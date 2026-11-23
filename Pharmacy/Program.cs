@@ -28,6 +28,32 @@ builder.Services.AddSwaggerGen(options =>
             Url = new Uri("https://github.com/andrewayyman"),
         }
     });
+
+    // JWT Bearer support in Swagger (Authorize button)
+    options.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
+    {
+        Name = "Authorization",
+        Type = SecuritySchemeType.Http,
+        Scheme = "bearer",
+        BearerFormat = "JWT",
+        In = ParameterLocation.Header,
+        Description = "Paste only the JWT token (no need to type Bearer)"
+    });
+
+    options.AddSecurityRequirement(new OpenApiSecurityRequirement
+    {
+        {
+            new OpenApiSecurityScheme
+            {
+                Reference = new OpenApiReference
+                {
+                    Type = ReferenceType.SecurityScheme,
+                    Id = "Bearer"
+                }
+            },
+            new string[] { }
+        }
+    });
 });
 
 
@@ -83,6 +109,19 @@ builder.Services
     });
 
 var app = builder.Build();
+    using (var scope = app.Services.CreateScope())
+{
+    var db = scope.ServiceProvider.GetRequiredService<PharmacyDbContext>();
+    db.Database.Migrate();
+
+    // make sure every role exists (ADMIN, PATIENT, PHARMACIST, CASHIER)
+    var roleManager = scope.ServiceProvider.GetRequiredService<RoleManager<IdentityRole>>();
+    foreach (var roleName in new[] { StaticUserRoles.ADMIN, StaticUserRoles.PATIENT, StaticUserRoles.PHARMACIST, StaticUserRoles.CASHIER, StaticUserRoles.INVENTORY, StaticUserRoles.ACCOUNTANT })
+    {
+        if (!await roleManager.RoleExistsAsync(roleName))
+            await roleManager.CreateAsync(new IdentityRole(roleName));
+    }
+}
 
 // Configure CORS
 app.UseCors(options =>
@@ -100,6 +139,8 @@ if ( app.Environment.IsDevelopment() )
 }
 
 app.UseHttpsRedirection();
+app.UseDefaultFiles();
+app.UseStaticFiles();
 
 app.UseAuthentication();
 app.UseAuthorization();

@@ -1,4 +1,4 @@
-﻿
+
 namespace Pharmacy.Controllers
 {
 	[Route("api/[controller]")]
@@ -8,30 +8,31 @@ namespace Pharmacy.Controllers
 		private readonly UserManager<ApplicationUser> _userManager;
 		private readonly RoleManager<IdentityRole> _roleManager;
 		private readonly IConfiguration _configuration;
-		public AuthController(UserManager<ApplicationUser> userManager, RoleManager<IdentityRole> roleManager, IConfiguration configuration)
+		private readonly PharmacyDbContext _context;
+		public AuthController(UserManager<ApplicationUser> userManager, RoleManager<IdentityRole> roleManager, IConfiguration configuration, PharmacyDbContext context)
 		{
 			_userManager = userManager;
 			_roleManager = roleManager;
 			_configuration = configuration;
+			_context = context;
 		}
 
-		//Route For Seeding my roles to DB
+		private static readonly string[] StaffRoles =
+			{ StaticUserRoles.ADMIN, StaticUserRoles.PHARMACIST, StaticUserRoles.CASHIER, StaticUserRoles.INVENTORY, StaticUserRoles.ACCOUNTANT };
+
+		// Roles are also created automatically when the application starts.
 		[HttpPost]
 		[Route("seed-roles")]
+		[Authorize(Roles = StaticUserRoles.ADMIN)]
 		public async Task<IActionResult> SeedRoles()
 		{
-			bool isAdminRoleExists = await _roleManager.RoleExistsAsync(StaticUserRoles.ADMIN);
-			bool isPatientRoleExists = await _roleManager.RoleExistsAsync(StaticUserRoles.PATIENT);
-
-			if (isAdminRoleExists && isPatientRoleExists)
-				return Ok("Roles seeding is Already Done");
-
-
-			await _roleManager.CreateAsync(new IdentityRole(StaticUserRoles.ADMIN));
-			await _roleManager.CreateAsync(new IdentityRole(StaticUserRoles.PATIENT));
-
-			return Ok("Role Seeding Done Successfully");
-
+			var wanted = new[] { StaticUserRoles.ADMIN, StaticUserRoles.PATIENT, StaticUserRoles.PHARMACIST, StaticUserRoles.CASHIER, StaticUserRoles.INVENTORY, StaticUserRoles.ACCOUNTANT };
+			foreach (var role in wanted)
+			{
+				if (!await _roleManager.RoleExistsAsync(role))
+					await _roleManager.CreateAsync(new IdentityRole(role));
+			}
+			return Ok("Roles are ready");
 		}
 
 		[HttpPost]
@@ -78,6 +79,7 @@ namespace Pharmacy.Controllers
 
 		[HttpPost]
 		[Route("Make-Admin")]
+		[Authorize(Roles = StaticUserRoles.ADMIN)]
 		public async Task<IActionResult> MakeAdmin(UpdatePermissionDto updatePermissionDto)
 		{
 			var user = await _userManager.FindByNameAsync(updatePermissionDto.UserName);
@@ -91,6 +93,112 @@ namespace Pharmacy.Controllers
 			return Ok("User is Admin now");
 		}
 
+
+		// ------------------------------------------------------------------ staff management (admin only)
+
+		// GET api/Auth/staff
+		[HttpGet("staff")]
+		[Authorize(Roles = StaticUserRoles.ADMIN)]
+		public async Task<IActionResult> GetStaff()
+		{
+			var result = new List<StaffDto>();
+			foreach (var role in StaffRoles)
+			{
+				var users = await _userManager.GetUsersInRoleAsync(role);
+				foreach (var u in users)
+				{
+					result.Add(new StaffDto
+					{
+						UserName = u.UserName ?? "",
+						FullName = ((u.FirstName ?? "") + " " + (u.LastName ?? "")).Trim(),
+						Email = u.Email,
+						Phone = u.Phone,
+						Role = role,
+						IsDisabled = await _userManager.IsLockedOutAsync(u)
+					});
+				}
+			}
+			return Ok(result.OrderBy(r => r.Role).ThenBy(r => r.UserName));
+		}
+
+		// POST api/Auth/staff
+		[HttpPost("staff")]
+		[Authorize(Roles = StaticUserRoles.ADMIN)]
+		public async Task<IActionResult> CreateStaff([FromBody] CreateStaffDto dto)
+		{
+			var role = (dto.Role ?? "").Trim().ToUpperInvariant();
+			if (!StaffRoles.Contains(role))
+				return BadRequest("Role must be ADMIN, PHARMACIST, CASHIER, INVENTORY or ACCOUNTANT.");
+
+			if (await _userManager.FindByNameAsync(dto.UserName) != null)
+				return BadRequest("Username already exists.");
+
+			var user = new ApplicationUser
+			{
+				FirstName = dto.FirstName.Trim(),
+				LastName = dto.LastName.Trim(),
+				UserName = dto.UserName.Trim(),
+				Email = dto.Email.Trim(),
+				Phone = string.IsNullOrWhiteSpace(dto.Phone) ? "-" : dto.Phone.Trim(),
+				Address = string.IsNullOrWhiteSpace(dto.Address) ? "-" : dto.Address.Trim(),
+				SecurityStamp = Guid.NewGuid().ToString(),
+			};
+
+			var created = await _userManager.CreateAsync(user, dto.Password);
+			if (!created.Succeeded)
+				return BadRequest("Could not create user: " + string.Join(" # ", created.Errors.Select(e => e.Description)));
+
+			await _userManager.AddToRoleAsync(user, role);
+			await _context.AuditAsync(User.Identity?.Name, "Staff created", user.UserName + " as " + role);
+			return Ok("Staff account created.");
+		}
+
+		// POST api/Auth/staff/{userName}/disable
+		[HttpPost("staff/{userName}/disable")]
+		[Authorize(Roles = StaticUserRoles.ADMIN)]
+		public async Task<IActionResult> DisableStaff(string userName)
+		{
+			var user = await _userManager.FindByNameAsync(userName);
+			if (user == null) return NotFound("User not found.");
+			if (string.Equals(user.UserName, User.Identity?.Name, StringComparison.OrdinalIgnoreCase))
+				return BadRequest("You cannot disable your own account.");
+
+			await _userManager.SetLockoutEnabledAsync(user, true);
+			await _userManager.SetLockoutEndDateAsync(user, DateTimeOffset.MaxValue);
+			await _context.AuditAsync(User.Identity?.Name, "Staff disabled", user.UserName ?? "");
+			return Ok("Account disabled.");
+		}
+
+		// POST api/Auth/staff/{userName}/enable
+		[HttpPost("staff/{userName}/enable")]
+		[Authorize(Roles = StaticUserRoles.ADMIN)]
+		public async Task<IActionResult> EnableStaff(string userName)
+		{
+			var user = await _userManager.FindByNameAsync(userName);
+			if (user == null) return NotFound("User not found.");
+
+			await _userManager.SetLockoutEndDateAsync(user, null);
+			await _context.AuditAsync(User.Identity?.Name, "Staff enabled", user.UserName ?? "");
+			return Ok("Account enabled.");
+		}
+
+		// POST api/Auth/staff/{userName}/reset-password
+		[HttpPost("staff/{userName}/reset-password")]
+		[Authorize(Roles = StaticUserRoles.ADMIN)]
+		public async Task<IActionResult> ResetStaffPassword(string userName, [FromBody] ResetPasswordDto dto)
+		{
+			var user = await _userManager.FindByNameAsync(userName);
+			if (user == null) return NotFound("User not found.");
+
+			await _userManager.RemovePasswordAsync(user);
+			var result = await _userManager.AddPasswordAsync(user, dto.NewPassword);
+			if (!result.Succeeded)
+				return BadRequest(string.Join(" # ", result.Errors.Select(e => e.Description)));
+
+			await _context.AuditAsync(User.Identity?.Name, "Password reset", user.UserName ?? "");
+			return Ok("Password changed.");
+		}
+
 		[HttpPost]
 		[Route("login")]
 		public async Task<IActionResult> LoginAsync(LoginDto loginDto)
@@ -99,6 +207,9 @@ namespace Pharmacy.Controllers
 
 			if (user is null)
 				return Unauthorized("Invalid Credentials");
+
+			if (await _userManager.IsLockedOutAsync(user))
+				return Unauthorized("This account is disabled. Contact the administrator.");
 
 			var isPasswordCorrect = await _userManager.CheckPasswordAsync(user, loginDto.Password);
 
@@ -111,10 +222,10 @@ namespace Pharmacy.Controllers
 		new Claim(ClaimTypes.Name, user.UserName),
 		new Claim(ClaimTypes.NameIdentifier, user.Id),
 		new Claim("JWTID", Guid.NewGuid().ToString()),
-		new Claim("FirstName", user.FirstName),
-		new Claim("LastName", user.LastName),
-		new Claim("Addres", user.Address),
-		new Claim("Phone", user.Phone),
+		new Claim("FirstName", user.FirstName ?? ""),
+		new Claim("LastName", user.LastName ?? ""),
+		new Claim("Addres", user.Address ?? ""),
+		new Claim("Phone", user.Phone ?? ""),
 	};
 
 			// Add role ID to claims
