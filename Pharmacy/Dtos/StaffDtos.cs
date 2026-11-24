@@ -22,6 +22,12 @@ namespace Pharmacy.Dtos
 		public bool IsDisabled { get; set; }
 	}
 
+	public class ChangePasswordDto
+	{
+		[Required] public string CurrentPassword { get; set; } = string.Empty;
+		[Required] public string NewPassword { get; set; } = string.Empty;
+	}
+
 	public class ResetPasswordDto
 	{
 		[Required] public string NewPassword { get; set; } = string.Empty;

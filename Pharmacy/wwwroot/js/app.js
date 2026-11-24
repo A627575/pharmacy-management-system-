@@ -264,10 +264,12 @@
     paintLoading();
     const canInv = hasAny(INV);
     const canFin = hasAny(FINANCE);
-    const [d, expiring, low] = await Promise.all([
+    const [d, expiring, low, profit, top] = await Promise.all([
       api('/Dashboard'),
       canInv ? safeList('/Stock/expiring?days=' + settings.expiryAlertDays) : canFin ? safeList('/Reports/expiry') : Promise.resolve(null),
       canInv ? safeList('/Stock/low') : canFin ? safeList('/Reports/low-stock') : Promise.resolve(null),
+      canFin ? api('/Reports/profit').catch(() => null) : Promise.resolve(null),
+      canFin ? safeList('/Reports/top-medicines') : Promise.resolve(null),
     ]);
     if (!live()) return;
 
@@ -293,7 +295,18 @@
         stat('Expired batches', d.expiredBatches, d.expiredBatches ? 'danger' : '', stockPage) +
         stat('Medicines in catalog', d.medicinesInCatalog, '', 'medicines') +
       '</div>' +
+      (profit ? '<div class="stats">' +
+        stat('Sales (last 30 days)', money(profit.sales)) +
+        stat('Net profit (last 30 days)', money(profit.netProfit), profit.netProfit < 0 ? 'danger' : '') +
+        stat('Expenses (last 30 days)', money(profit.expenses)) + '</div>' : '') +
       '<div class="card"><h3>Sales - last 7 days</h3><div class="bars">' + bars + '</div></div>' +
+      ((top && top.length) ? '<div class="card"><h3>Top selling medicines (last 30 days)</h3>' + (() => {
+        const rows8 = top.slice(0, 8);
+        const mx = Math.max(1, ...rows8.map((r) => r.quantity));
+        return rows8.map((r) => '<div class="hbar"><span class="hb-name">' + esc(r.medicine) + '</span>' +
+          '<div class="hb-track"><div class="hb-fill" style="width:' + Math.max(2, Math.round((r.quantity / mx) * 100)) + '%"></div></div>' +
+          '<span class="hb-val">' + r.quantity + ' <span class="muted">(' + money(r.revenue) + ')</span></span></div>').join('');
+      })() + '</div>' : '') +
       (expiring === null ? '' : '<div class="card flush"><div style="padding:16px 18px 0"><h3>Expired and expiring batches (next ' + settings.expiryAlertDays + ' days)</h3></div>' +
         table([
           { h: 'Medicine', cell: (b) => esc(b.medicineName) },
@@ -363,9 +376,108 @@
         { h: 'Status', cell: (m) => (m.isActive ? badge('Active', 'ok') : badge('Inactive', 'danger')) },
         { h: '', cls: 'actions', cell: (m) =>
           '<button class="btn ghost small" data-act="batches" data-id="' + m.id + '">Batches</button>' +
+          '<button class="btn ghost small" data-act="label" data-id="' + m.id + '">Label</button>' +
           '<button class="btn ghost small" data-act="edit" data-id="' + m.id + '">Edit</button>' +
           '<button class="btn danger small" data-act="delete" data-id="' + m.id + '">Delete</button>' },
       ], rows, needle ? 'No medicine matches your search.' : 'The catalog is empty. Add a medicine or import the sample catalog.');
+    }
+
+    const IMPORT_TEMPLATE =
+      'Name,Generic,Company,Category,Strength,Form,PackSize,Barcode,Price,Prescription,BatchNo,Expiry,Qty,Cost,SalePrice\r\n' +
+      'Panadol 500mg,Paracetamol,GSK,Pain Relief,500mg,Tablet,10 tablets,,35,No,B1001,12/2027,100,28,35\r\n' +
+      'Augmentin 625mg,Amoxicillin + Clavulanic acid,GSK,Antibiotic,625mg,Tablet,6 tablets,,650,Yes,A2002,06/2027,20,540,650\r\n' +
+      'Brufen Syrup,Ibuprofen,Abbott,Pain Relief,100mg/5ml,Syrup,120 ml,,180,No,,,,,\r\n';
+
+    function downloadTemplate() {
+      const blob = new Blob(['﻿' + IMPORT_TEMPLATE], { type: 'text/csv;charset=utf-8' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'medicines-import-template.csv';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+    }
+
+    function showImportResult(r) {
+      modal({
+        title: 'Import finished', wide: true, hideFooter: true,
+        body: '<div class="stats">' +
+            '<div class="stat"><span>New medicines</span><strong>' + r.medicinesAdded + '</strong></div>' +
+            '<div class="stat"><span>Already in catalog</span><strong>' + r.medicinesExisting + '</strong></div>' +
+            '<div class="stat"><span>Stock batches added</span><strong>' + r.batchesAdded + '</strong></div>' +
+            '<div class="stat ' + (r.rowsWithErrors ? 'warn' : '') + '"><span>Rows skipped</span><strong>' + r.rowsWithErrors + '</strong></div>' +
+          '</div>' +
+          (r.errors && r.errors.length
+            ? '<h4>Rows that need fixing</h4><div style="max-height:220px;overflow:auto;font-size:13px;line-height:1.7">' +
+              r.errors.map((e) => '<div>' + esc(e) + '</div>').join('') + '</div>' +
+              '<p class="muted">Fix these rows in your file and import again. Rows that were fine are already saved and will not be duplicated.</p>'
+            : '<p class="muted">All rows were imported.</p>') +
+          '<div class="modal-foot"><button type="button" class="btn primary" data-close>Done</button></div>',
+      });
+    }
+
+    function openImport() {
+      modal({
+        title: 'Import medicines from Excel / CSV', wide: true, submitText: 'Import',
+        body: '<p class="muted" style="margin-top:0">1. Fill your medicines in Excel (columns like the template).<br>' +
+          '2. Save the file. Both <b>Excel (.xlsx)</b> and <b>CSV</b> files work.<br>' +
+          '3. Choose that file below and press Import.</p>' +
+          '<p><button type="button" class="btn ghost" id="tpl-btn">Download template</button></p>' +
+          '<p class="muted" style="font-size:13px">Required: <b>Name</b> and <b>Price</b> (for new medicines). Optional: Generic, Company, Category, Strength, Form, PackSize, Barcode, Prescription (Yes/No). ' +
+          'To add opening stock in the same file also fill <b>Expiry</b> (like 12/2027) and <b>Qty</b>, and if you want <b>BatchNo</b>, <b>Cost</b>, <b>SalePrice</b>. ' +
+          'Medicines that already exist are not duplicated.</p>' +
+          '<label>Excel or CSV file<input type="file" name="file" accept=".xlsx,.csv,.txt" required></label>',
+        onSubmit: async (f) => {
+          const file = f.file.files[0];
+          if (!file) throw new Error('Choose a file first.');
+          let csv;
+          if (/\.xlsx$/i.test(file.name)) csv = await xlsxToCsv(await file.arrayBuffer());
+          else if (/\.xls$/i.test(file.name)) throw new Error('Old .xls files are not supported. In Excel use Save As and choose Excel Workbook (.xlsx).');
+          else csv = await file.text();
+          const r = await api('/Import/medicines', { method: 'POST', body: { csv } });
+          setTimeout(() => showImportResult(r), 60);
+          await load();
+        },
+      });
+      const t = document.getElementById('tpl-btn');
+      if (t) t.onclick = downloadTemplate;
+    }
+
+    function openLabels(m) {
+      const code = m.barcode || ('2' + String(m.id).padStart(9, '0'));
+      const dlg = modal({
+        title: 'Barcode labels - ' + m.name, submitText: 'Print labels',
+        body: '<p class="muted" style="margin-top:0">' + (m.barcode
+            ? 'Barcode: <strong>' + esc(m.barcode) + '</strong>'
+            : 'This medicine has no barcode yet. Printing will give it the code <strong>' + esc(code) + '</strong> and save it.') + '</p>' +
+          '<div class="grid-2"><label>Number of labels<input name="count" type="number" min="1" max="200" value="12" required></label>' +
+          '<label style="display:flex;gap:8px;align-items:center;margin-top:24px"><input type="checkbox" name="showPrice" checked> Show price on label</label></div>' +
+          '<div style="margin-top:8px;max-width:220px">' + code128Svg(code, 40) + '<div class="muted" style="text-align:center">' + esc(code) + '</div></div>',
+        onSubmit: async (f) => {
+          const n = Math.min(200, Math.max(1, parseInt(f.count.value, 10) || 1));
+          if (!m.barcode) {
+            await api('/Medicines/' + m.id, { method: 'PUT', body: {
+              name: m.name, genericName: m.genericName || null, manufacturerId: m.manufacturerId || null, categoryId: m.categoryId,
+              strength: m.strength || null, dosageForm: m.dosageForm || null, packSize: m.packSize || null, barcode: code,
+              price: m.price, description: m.description || m.name, requiresPrescription: !!m.requiresPrescription, isActive: m.isActive !== false,
+            } });
+            m.barcode = code;
+          }
+          const one = '<div class="label"><div class="lb-name">' + esc(m.name) + '</div>' +
+            (f.showPrice.checked ? '<div class="lb-price">' + money(m.price) + '</div>' : '') +
+            code128Svg(code, 40) + '<div class="lb-code">' + esc(code) + '</div></div>';
+          const root = $('#print-root');
+          root.innerHTML = '<div class="labels">' + one.repeat(n) + '</div>';
+          setTimeout(() => {
+            document.body.classList.add('printing');
+            window.print();
+            document.body.classList.remove('printing');
+            root.innerHTML = '';
+          }, 150);
+          setTimeout(load, 400);
+        },
+      });
+      return dlg;
     }
 
     function paint() {
@@ -373,7 +485,8 @@
         pageHead('Medicine catalog',
           '<input id="med-search" type="search" placeholder="Search name, generic, company or barcode" value="' + esc(q) + '">' +
           '<select id="med-status" style="min-width:120px"><option value="all">All</option><option value="active">Active</option><option value="inactive">Inactive</option></select>' +
-          '<button class="btn ghost" data-act="seed">Import sample catalog</button>' +
+          '<button class="btn ghost" data-act="import">Import from Excel</button>' +
+          '<button class="btn ghost" data-act="seed">Sample catalog</button>' +
           '<button class="btn primary" data-act="add">+ Add medicine</button>') +
         '<div class="card flush" id="med-table"></div>';
       $('#med-status').value = statusFilter;
@@ -471,6 +584,8 @@
       const m = meds.find((x) => String(x.id) === btn.dataset.id);
       if (btn.dataset.act === 'add') openForm(null);
       else if (btn.dataset.act === 'edit' && m) openForm(m);
+      else if (btn.dataset.act === 'import') openImport();
+      else if (btn.dataset.act === 'label' && m) openLabels(m);
       else if (btn.dataset.act === 'batches' && m) showBatches(m);
       else if (btn.dataset.act === 'seed') {
         if (!(await confirmBox('Add about 25 common medicines (with companies and categories) to the catalog? Medicines that already exist are skipped.', 'Import'))) return;
@@ -913,13 +1028,161 @@
       '</div>';
   }
 
-  function printBill(o) {
+  // Reads the first sheet of an .xlsx file in the browser and returns it as CSV text.
+  async function xlsxToCsv(buf) {
+    const dv = new DataView(buf);
+    const u8 = new Uint8Array(buf);
+    const dec = new TextDecoder();
+    let eocd = -1;
+    for (let i = u8.length - 22; i >= Math.max(0, u8.length - 70000); i--) {
+      if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+    }
+    if (eocd < 0) throw new Error('This is not a valid Excel (.xlsx) file. In Excel use Save As and choose Excel Workbook (.xlsx).');
+    const count = dv.getUint16(eocd + 10, true);
+    let p = dv.getUint32(eocd + 16, true);
+    const files = {};
+    for (let n = 0; n < count; n++) {
+      if (dv.getUint32(p, true) !== 0x02014b50) break;
+      const method = dv.getUint16(p + 10, true);
+      const csize = dv.getUint32(p + 20, true);
+      const nlen = dv.getUint16(p + 28, true);
+      const elen = dv.getUint16(p + 30, true);
+      const clen = dv.getUint16(p + 32, true);
+      const off = dv.getUint32(p + 42, true);
+      files[dec.decode(u8.subarray(p + 46, p + 46 + nlen))] = { method, csize, off };
+      p += 46 + nlen + elen + clen;
+    }
+    async function read(name) {
+      const f = files[name];
+      if (!f) return null;
+      const nlen = dv.getUint16(f.off + 26, true);
+      const elen = dv.getUint16(f.off + 28, true);
+      const start = f.off + 30 + nlen + elen;
+      const data = u8.subarray(start, start + f.csize);
+      if (f.method === 0) return dec.decode(data);
+      if (typeof DecompressionStream === 'undefined') throw new Error('This browser cannot read .xlsx files. Save the file as CSV UTF-8 instead, or use Chrome.');
+      const stream = new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+      return await new Response(stream).text();
+    }
+
+    const shared = [];
+    const ssXml = await read('xl/sharedStrings.xml');
+    if (ssXml) {
+      const sd = new DOMParser().parseFromString(ssXml, 'application/xml');
+      sd.querySelectorAll('si').forEach((si) => {
+        shared.push(Array.from(si.querySelectorAll('t')).filter((t) => t.parentElement.localName !== 'rPh').map((t) => t.textContent).join(''));
+      });
+    }
+    const sheetName = Object.keys(files).filter((n) => /^xl\/worksheets\/sheet\d+\.xml$/.test(n))
+      .sort((a, b) => parseInt(a.match(/(\d+)\.xml/)[1], 10) - parseInt(b.match(/(\d+)\.xml/)[1], 10))[0];
+    if (!sheetName) throw new Error('No sheet found in this Excel file.');
+    const doc = new DOMParser().parseFromString(await read(sheetName), 'application/xml');
+    const colIdx = (ref) => { let n = 0; for (const ch of /^[A-Z]+/.exec(ref)[0]) n = n * 26 + ch.charCodeAt(0) - 64; return n - 1; };
+
+    const table = [];
+    doc.querySelectorAll('sheetData > row').forEach((rowEl) => {
+      const row = [];
+      rowEl.querySelectorAll(':scope > c').forEach((c) => {
+        const t = c.getAttribute('t');
+        const v = c.querySelector('v');
+        let val = '';
+        if (t === 's') val = shared[parseInt(v ? v.textContent : '-1', 10)] || '';
+        else if (t === 'inlineStr') val = Array.from(c.querySelectorAll('t')).map((x) => x.textContent).join('');
+        else if (v) val = v.textContent;
+        row[colIdx(c.getAttribute('r'))] = val;
+      });
+      table.push(Array.from(row, (x) => (x === undefined ? '' : x)));
+    });
+    if (!table.length) throw new Error('The first sheet is empty.');
+
+    // Excel stores dates as numbers: turn the Expiry / Mfg columns back into dates (month-only expiry = end of that month)
+    const norm = (h) => String(h || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    const dateCols = {};
+    table[0].forEach((h, i) => {
+      const k = norm(h);
+      if (['expiry', 'expirydate', 'exp'].includes(k)) dateCols[i] = 'exp';
+      else if (['mfg', 'mfgdate', 'manufacturedate'].includes(k)) dateCols[i] = 'mfg';
+    });
+    const two = (n) => String(n).padStart(2, '0');
+    for (let r = 1; r < table.length; r++) {
+      Object.keys(dateCols).forEach((ci) => {
+        const val = table[r][ci];
+        if (val !== undefined && /^\d+(\.\d+)?$/.test(val) && Number(val) > 20000 && Number(val) < 80000) {
+          const d = new Date(Date.UTC(1899, 11, 30) + Math.floor(Number(val)) * 86400000);
+          table[r][ci] = (dateCols[ci] === 'exp' && d.getUTCDate() === 1)
+            ? two(d.getUTCMonth() + 1) + '/' + d.getUTCFullYear()
+            : two(d.getUTCDate()) + '/' + two(d.getUTCMonth() + 1) + '/' + d.getUTCFullYear();
+        }
+      });
+    }
+    return table.map((row) => row.map((v) => (/[",\n\r]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v)).join(',')).join('\r\n');
+  }
+
+  // ---- thermal (80mm) receipt, WhatsApp link, Code128 barcode
+  function receiptHtml(o) {
+    const row = (a, b, bold) => '<div class="rc-row' + (bold ? ' rc-bold' : '') + '"><span>' + a + '</span><span>' + b + '</span></div>';
+    const items = o.items.map((i) =>
+      '<div class="rc-item"><div>' + esc(i.medicineName) + '</div>' + row(i.quantity + ' x ' + money(i.unitPrice), money(i.lineTotal))).join('');
+    const pays = (o.payments || []).map((p) => esc(payLabel(p.method)) + ' ' + money(p.amount)).join(', ');
+    return '<div class="receipt">' +
+      '<div class="rc-center rc-title">' + esc(settings.shopName) + '</div>' +
+      '<div class="rc-center">' + esc([settings.address, settings.phone].filter(Boolean).join(' | ')) + '</div>' +
+      '<hr>' + row('Bill', esc(o.orderNo)) + row('Date', fmtDateTime(o.createdAt)) +
+      (o.customerName ? row('Customer', esc(o.customerName)) : '') + '<hr>' + items + '<hr>' +
+      ((o.discountAmount || o.taxAmount) ? row('Subtotal', money(o.subtotal)) : '') +
+      (o.discountAmount ? row('Discount', '- ' + money(o.discountAmount)) : '') +
+      (o.taxAmount ? row('Tax (' + o.taxPercent + '%)', money(o.taxAmount)) : '') +
+      row('TOTAL', money(o.totalAmount), true) +
+      (o.isWalkIn ? row('Paid', money(o.amountPaid)) : '') +
+      (o.isWalkIn && o.dueAmount > 0 ? row('Balance due', money(o.dueAmount), true) : '') +
+      (pays ? '<div class="rc-center">' + pays + '</div>' : '') + '<hr>' +
+      '<div class="rc-center">' + esc(settings.receiptFooter || 'Thank you!') + '</div></div>';
+  }
+
+  function printBill(o, thermal) {
     const root = $('#print-root');
-    root.innerHTML = billHtml(o);
+    root.innerHTML = thermal ? receiptHtml(o) : billHtml(o);
+    let st = null;
+    if (thermal) {
+      st = document.createElement('style');
+      st.textContent = '@page { size: 80mm auto; margin: 2mm; }';
+      document.head.appendChild(st);
+      document.body.classList.add('thermal');
+    }
     document.body.classList.add('printing');
     window.print();
-    document.body.classList.remove('printing');
+    document.body.classList.remove('printing', 'thermal');
+    if (st) st.remove();
     root.innerHTML = '';
+  }
+
+  // Pakistani numbers: 0300... -> 92300...
+  function waNumber(phone) {
+    let d = String(phone || '').replace(/\D/g, '');
+    if (!d) return '';
+    if (d.startsWith('00')) d = d.slice(2);
+    else if (d.startsWith('0')) d = '92' + d.slice(1);
+    return d;
+  }
+  const whatsappUrl = (phone, text) => 'https://wa.me/' + waNumber(phone) + '?text=' + encodeURIComponent(text);
+
+  const C128 = ['212222','222122','222221','121223','121322','131222','122213','122312','132212','221213','221312','231212','112232','122132','122231','113222','123122','123221','223211','221132','221231','213212','223112','312131','311222','321122','321221','312212','322112','322211','212123','212321','232121','111323','131123','131321','112313','132113','132311','211313','231113','231311','112133','112331','132131','113123','113321','133121','313121','211331','231131','213113','213311','213131','311123','311321','331121','312113','312311','332111','314111','221411','431111','111224','111422','121124','121421','141122','141221','112214','112412','122114','122411','142112','142211','241211','221114','413111','241112','134111','111242','121142','121241','114212','124112','124211','411212','421112','421211','212141','214121','412121','111143','111341','131141','114113','114311','411113','411311','113141','114131','311141','411131','211412','211214','211232','2331112'];
+  function code128Svg(text, height) {
+    const codes = [104];
+    for (const ch of String(text)) { const c = ch.charCodeAt(0); codes.push(c >= 32 && c <= 126 ? c - 32 : 31); }
+    let sum = codes[0];
+    for (let i = 1; i < codes.length; i++) sum += codes[i] * i;
+    codes.push(sum % 103, 106);
+    let x = 10, bars = '';
+    codes.forEach((c) => {
+      const pat = C128[c];
+      for (let i = 0; i < pat.length; i++) {
+        const w = Number(pat[i]);
+        if (i % 2 === 0) bars += '<rect x="' + x + '" y="0" width="' + w + '" height="' + height + '"/>';
+        x += w;
+      }
+    });
+    return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + (x + 10) + ' ' + height + '" preserveAspectRatio="none" class="bc-svg"><g fill="#000">' + bars + '</g></svg>';
   }
 
   async function showPrescription(orderId) {
@@ -973,7 +1236,8 @@
     const admin = isManager();
     const btn = (key, label, cls) => '<button type="button" class="btn ' + cls + '" data-bill="' + key + '">' + label + '</button>';
 
-    let actions = btn('print', 'Print bill', 'ghost');
+    let actions = btn('print', 'Print bill', 'ghost') + btn('print80', 'Print receipt (80mm)', 'ghost');
+    if (o.phone) actions += btn('wa', 'Send on WhatsApp', 'ghost');
     if (o.hasPrescription) actions += btn('rx', 'View prescription', 'ghost');
     if (admin) {
       if (o.status === 'Placed' && o.prescriptionStatus === 'Pending') {
@@ -1005,7 +1269,12 @@
       if (!b) return;
       const base = '/Orders/' + o.id;
       switch (b.dataset.bill) {
-        case 'print': printBill(o); break;
+        case 'print': printBill(o, false); break;
+        case 'print80': printBill(o, true); break;
+        case 'wa':
+          window.open(whatsappUrl(o.phone, settings.shopName + '\nBill ' + o.orderNo + '\nTotal: ' + money(o.totalAmount) +
+            (o.isWalkIn ? '\nPaid: ' + money(o.amountPaid) : '') + (o.dueAmount > 0 ? '\nBalance due: ' + money(o.dueAmount) : '') + '\nThank you!'), '_blank');
+          break;
         case 'rx': showPrescription(o.id); break;
         case 'return': openReturn(o, m, onChange); break;
         case 'approve': await run(base + '/prescription/review', { approve: true }, 'Prescription approved.'); break;
@@ -1059,7 +1328,8 @@
           : m.availableQuantity <= 10 ? badge('Only ' + m.availableQuantity + ' left', 'warn') : badge('In stock', 'ok') },
         { h: 'Quantity', cls: 'actions', cell: (m) => m.inStock
           ? '<input type="number" min="1" max="' + m.availableQuantity + '" value="1" data-qty="' + m.id + '" style="width:80px;margin:0 6px 0 0">' +
-            '<button class="btn primary small" data-add="' + m.id + '">Add</button>'
+            '<button class="btn primary small" data-add="' + m.id + '">Add</button>' +
+            (m.genericName ? '<button class="btn ghost small" style="margin-left:6px" data-sub="' + m.id + '" title="Same salt, other brands">Alt.</button>' : '')
           : '<button class="btn ghost small" disabled>Unavailable</button>' },
       ], rows, needle ? 'No medicine matches your search.' : 'No medicines available yet.');
     }
@@ -1158,6 +1428,29 @@
       refresh();
     });
     m.wrap.addEventListener('click', (e) => {
+      const sub = e.target.closest('[data-sub]');
+      if (sub) {
+        const m = byId(sub.dataset.sub);
+        if (!m) return;
+        const gk = (g) => String(g || '').toLowerCase().split(/[+,\/]/).map((x) => x.trim()).filter(Boolean).sort().join('+');
+        const alts = items.filter((x) => x.id !== m.id && x.inStock && gk(x.genericName) && gk(x.genericName) === gk(m.genericName));
+        const dlg = modal({
+          title: 'Substitutes for ' + m.name + ' (' + m.genericName + ')', wide: true, hideFooter: true,
+          body: table([
+            { h: 'Medicine', cell: (x) => '<strong>' + esc(x.name) + '</strong><div class="muted">' + esc([x.manufacturer, x.packSize].filter(Boolean).join(' · ')) + '</div>' },
+            { h: 'Price', cls: 'num', cell: (x) => money(x.price) },
+            { h: 'In stock', cls: 'num', cell: (x) => x.availableQuantity },
+            { h: '', cls: 'actions', cell: (x) => '<button type="button" class="btn primary small" data-subadd="' + x.id + '">Add 1</button>' },
+          ], alts, 'No other brand with the same salt is in stock.'),
+        });
+        dlg.wrap.addEventListener('click', (ev) => {
+          const a = ev.target.closest('[data-subadd]');
+          if (!a) return;
+          const x = byId(a.dataset.subadd);
+          if (x && addToSale(x, 1)) { toast(x.name + ' added.', 'ok'); dlg.close(); }
+        });
+        return;
+      }
       const rm = e.target.closest('[data-crm]');
       if (rm) { cart.delete(Number(rm.dataset.crm)); refresh(); }
     });
@@ -1215,14 +1508,15 @@
         { h: 'Quantity', cls: 'actions', cell: (m) => m.inStock
           ? '<input type="number" min="1" max="' + m.availableQuantity + '" value="1" data-qty="' + m.id + '" style="width:80px;margin:0 6px 0 0">' +
             '<button class="btn primary small" data-add="' + m.id + '">Add</button>'
-          : '<button class="btn ghost small" disabled>Unavailable</button>' },
+          : (m.genericName ? '<button class="btn ghost small" data-sub="' + m.id + '">Substitutes</button>' : '<button class="btn ghost small" disabled>Unavailable</button>') },
       ], rows, needle ? 'No medicine matches your search.' : 'No medicines yet.');
     }
 
     function figures() {
       const lines = Array.from(sale.values());
       const subtotal = r2(lines.reduce((sum, c) => sum + c.price * c.qty, 0));
-      const disc = Math.min(Math.max(0, r2(Number(discount) || 0)), subtotal);
+      const lineDisc = r2(lines.reduce((sum, c) => sum + Math.min(Math.max(0, Number(c.disc) || 0), c.price * c.qty), 0));
+      const disc = Math.min(Math.max(0, r2((Number(discount) || 0) + lineDisc)), subtotal);
       const tax = r2((subtotal - disc) * (Number(taxPct) || 0) / 100);
       const total = r2(subtotal - disc + tax);
       let paid;
@@ -1237,7 +1531,7 @@
       let pay = '';
       if (f.lines.length) {
         pay = '<div class="toolbar" style="margin-top:12px">' +
-          '<label>Discount (Rs)<input type="number" id="c-disc" min="0" step="0.01" value="' + (discount || 0) + '" style="width:120px"></label>' +
+          '<label>Extra discount on whole bill (Rs)<input type="number" id="c-disc" min="0" step="0.01" value="' + (discount || 0) + '" style="width:120px"></label>' +
           '<label>Tax %<input type="number" id="c-tax" min="0" max="100" step="0.01" value="' + taxPct + '" style="width:100px"></label>' +
           '<label>Payment<select id="c-pay">' +
             ['Cash', 'Card', 'BankTransfer', 'Split'].map((m) => '<option value="' + m + '"' + (m === method ? ' selected' : '') + '>' +
@@ -1255,7 +1549,8 @@
           { h: 'Price', cls: 'num', cell: (c) => money(c.price) },
           { h: 'Qty', cls: 'num', cell: (c) => '<input type="number" min="1" max="' + c.max + '" value="' + c.qty +
             '" data-cqty="' + c.id + '" style="width:80px;margin:0">' },
-          { h: 'Total', cls: 'num', cell: (c) => money(c.price * c.qty) },
+          { h: 'Discount (Rs)', cls: 'num', cell: (c) => '<input type="number" min="0" step="0.01" value="' + (c.disc || 0) + '" data-cdisc="' + c.id + '" style="width:90px;margin:0">' },
+          { h: 'Total', cls: 'num', cell: (c) => money(c.price * c.qty - Math.min(Math.max(0, Number(c.disc) || 0), c.price * c.qty)) },
           { h: '', cls: 'actions', cell: (c) => '<button type="button" class="icon-btn danger" data-crm="' + c.id + '" title="Remove">&times;</button>' },
         ], f.lines, 'No medicine added yet. Search above and press Add.') +
         (f.lines.length
@@ -1279,6 +1574,7 @@
     drawList();
     drawBill();
     syncWalk();
+    { const s0 = $('#c-search'); if (s0) s0.focus(); }
 
     function addToSale(m, qty) {
       const have = sale.has(m.id) ? sale.get(m.id).qty : 0;
@@ -1286,7 +1582,7 @@
         toast('Only ' + m.availableQuantity + ' of ' + m.name + ' in stock' + (have ? ' (' + have + ' already on the bill).' : '.'), 'error');
         return false;
       }
-      sale.set(m.id, { id: m.id, name: m.name, price: m.price, rx: m.requiresPrescription, max: m.availableQuantity, qty: have + qty });
+      sale.set(m.id, { id: m.id, name: m.name, price: m.price, rx: m.requiresPrescription, max: m.availableQuantity, qty: have + qty, disc: sale.has(m.id) ? sale.get(m.id).disc : 0 });
       received = '';
       drawBill();
       return true;
@@ -1317,6 +1613,11 @@
       if (t.id === 'c-scash') { splitCash = t.value; drawBill(); return; }
       if (t.id === 'c-scard') { splitCard = t.value; drawBill(); return; }
       if (t.id === 'c-rx') { rxChecked = t.checked; return; }
+      if (t.dataset && t.dataset.cdisc) {
+        const line = sale.get(Number(t.dataset.cdisc));
+        if (line) { line.disc = Math.max(0, Number(t.value) || 0); received = ''; drawBill(); }
+        return;
+      }
       if (t.dataset && t.dataset.cqty) {
         const line = sale.get(Number(t.dataset.cqty));
         if (!line) return;
@@ -1394,6 +1695,7 @@
         drawList();
         drawBill();
         showBill(order.id, null);
+        { const s1 = $('#c-search'); if (s1) s1.focus(); }
       }
     };
   }
@@ -1676,6 +1978,7 @@
           { h: 'Address', cell: (c) => esc(c.address || '-') },
           { h: 'Balance (udhaar)', cls: 'num', cell: (c) => (c.balance > 0 ? badge(money(c.balance), 'warn') : money(c.balance)) },
           { h: '', cls: 'actions', cell: (c) =>
+            (c.balance > 0 && c.phone ? '<button class="btn ghost small" data-act="wa" data-id="' + c.id + '">WhatsApp reminder</button>' : '') +
             '<button class="btn ghost small" data-act="open" data-id="' + c.id + '">Ledger / history</button>' +
             '<button class="btn ghost small" data-act="edit" data-id="' + c.id + '">Edit</button>' },
         ], list, 'No customers yet.');
@@ -1718,6 +2021,7 @@
           '<h3 style="margin-top:16px">Purchase history</h3>' + table([
             { h: 'Bill', cell: (o) => '<a href="#" data-bill="' + o.id + '">' + esc(o.orderNo) + '</a>' },
             { h: 'Date', cell: (o) => fmtDateTime(o.createdAt) },
+            { h: 'Medicines', cell: (o) => '<span class="muted">' + esc((o.items || []).join(', ')) + '</span>' },
             { h: 'Total', cls: 'num', cell: (o) => money(o.totalAmount) },
             { h: 'Status', cell: (o) => orderBadge(o.status) },
           ], d.orders, 'No bills yet.'),
@@ -1760,6 +2064,13 @@
       if (b.dataset.act === 'new') openForm(null);
       if (b.dataset.act === 'edit') openForm(list.find((c) => String(c.id) === b.dataset.id));
       if (b.dataset.act === 'open') openDetails(b.dataset.id);
+      if (b.dataset.act === 'wa') {
+        const c = list.find((x) => String(x.id) === b.dataset.id);
+        if (c) {
+          window.open(whatsappUrl(c.phone, 'Assalam o Alaikum ' + c.name + ', ' + settings.shopName + ' ki taraf se yaad-dehani: aap ka baqaya udhaar ' +
+            money(c.balance) + ' hai. Meharbani farma kar ada kar dein. Shukriya.'), '_blank');
+        }
+      }
     };
     await load();
   }
@@ -2254,6 +2565,15 @@
           : '<div class="toolbar" style="margin-top:12px"><label>Cash counted in drawer<input type="number" id="cl-counted" min="0" step="0.01" value="' + c.expectedCash + '"></label>' +
             '<label style="min-width:260px">Note<input id="cl-note" maxlength="300"></label><button class="btn primary" id="cl-close">Close the day</button></div>') +
         '</div>' +
+        ((d.byCashier && d.byCashier.length) ? '<div class="card flush"><div style="padding:16px 18px 0"><h3>Sales by staff member</h3></div>' + table([
+          { h: 'Staff', cell: (r) => '<strong>' + esc(r.cashier) + '</strong>' },
+          { h: 'Bills', cls: 'num', cell: (r) => r.bills },
+          { h: 'Total', cls: 'num', cell: (r) => money(r.totalSales) },
+          { h: 'Cash', cls: 'num', cell: (r) => money(r.cash) },
+          { h: 'Card', cls: 'num', cell: (r) => money(r.card) },
+          { h: 'Bank transfer', cls: 'num', cell: (r) => money(r.bank) },
+          { h: 'Credit', cls: 'num', cell: (r) => money(r.credit) },
+        ], d.byCashier) + '</div>' : '') +
         '<div class="card flush"><div style="padding:16px 18px 0"><h3>Previous closings</h3></div>' + table([
           { h: 'Date', cell: (r) => fmtDate(r.date) },
           { h: 'Bills', cls: 'num', cell: (r) => r.bills },
@@ -2294,7 +2614,36 @@
         '<label>Text at the bottom of the bill<input name="footer" maxlength="300" value="' + esc(s.receiptFooter || '') + '" placeholder="Thank you! Get well soon."></label>' +
         '<div class="form-error" id="set-err" hidden></div>' +
         '<div style="margin-top:12px"><button class="btn primary" type="submit">Save settings</button></div>' +
-      '</form>';
+      '</form>' +
+      '<div class="card" id="bk-card"><h3>Database backup</h3><div id="bk-body" class="muted">Loading...</div></div>';
+    async function loadBackups() {
+      const box = $('#bk-body');
+      if (!box) return;
+      try {
+        const b = await api('/Backup');
+        box.className = '';
+        box.innerHTML =
+          '<p class="muted" style="margin-top:0">Your whole data (medicines, stock, bills, udhaar) is saved in one backup file on the computer where SQL Server runs' +
+          (b.folder ? ': <strong>' + esc(b.folder) + '</strong>' : '') + '. ' +
+          (b.daily ? 'A backup is also taken automatically every day at <strong>' + esc(b.dailyAt) + '</strong> while the application is running.' : 'Automatic daily backup is off.') +
+          ' Copy the backup files to a USB drive or Google Drive now and then.</p>' +
+          '<button class="btn primary" id="bk-now">Backup now</button>' +
+          '<div style="margin-top:14px">' + table([
+            { h: 'Date', cell: (r) => fmtDateTime(r.finished) },
+            { h: 'File', cell: (r) => esc(r.path) },
+            { h: 'Size', cls: 'num', cell: (r) => r.sizeMb + ' MB' },
+          ], b.items, 'No backup found yet. Press Backup now.') + '</div>';
+        $('#bk-now').onclick = async (ev) => {
+          ev.target.disabled = true;
+          const r = await attempt(() => api('/Backup', { method: 'POST' }));
+          if (r) toast('Backup saved: ' + r.path, 'ok');
+          await loadBackups();
+        };
+      } catch (ex) {
+        box.textContent = ex.message;
+      }
+    }
+    loadBackups();
     $('#set-form').onsubmit = async (e) => {
       e.preventDefault();
       const f = e.target;
@@ -2556,6 +2905,19 @@
   });
 
   $('#logout-btn').addEventListener('click', () => logout());
+  $('#pw-btn').addEventListener('click', () => {
+    modal({
+      title: 'Change my password', submitText: 'Change password',
+      body: '<label>Current password<input name="cur" type="password" autocomplete="current-password" required></label>' +
+        '<label>New password (min 8 characters)<input name="pw" type="password" minlength="8" autocomplete="new-password" required></label>' +
+        '<label>New password again<input name="pw2" type="password" minlength="8" autocomplete="new-password" required></label>',
+      onSubmit: async (f) => {
+        if (f.pw.value !== f.pw2.value) throw new Error('The two new passwords are not the same.');
+        await api('/Auth/change-password', { method: 'POST', body: { currentPassword: f.cur.value, newPassword: f.pw.value } });
+        toast('Password changed.', 'ok');
+      },
+    });
+  });
   $('#menu-btn').addEventListener('click', () => document.body.classList.toggle('sidebar-open'));
   $('#sidebar-backdrop').addEventListener('click', () => document.body.classList.remove('sidebar-open'));
   window.addEventListener('hashchange', render);

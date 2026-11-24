@@ -403,3 +403,36 @@ td.actions .btn { margin-left: 4px; }
 .auth-brand .brand-row .logo.logo-word { margin: 0; }
 .stat.clickable { cursor: pointer; transition: transform .15s, box-shadow .15s; }
 .stat.clickable:hover { transform: translateY(-3px); box-shadow: 0 8px 22px rgba(30, 90, 190, .18); }
+
+/* ---------- thermal receipt (80mm), barcode labels ---------- */
+.receipt { width: 72mm; font-family: Consolas, 'Courier New', monospace; font-size: 12px; color: #000; line-height: 1.35; }
+.receipt hr { border: 0; border-top: 1px dashed #000; margin: 5px 0; }
+.receipt .rc-center { text-align: center; }
+.receipt .rc-title { font-size: 16px; font-weight: 700; }
+.receipt .rc-row { display: flex; justify-content: space-between; gap: 8px; }
+.receipt .rc-bold { font-weight: 700; font-size: 14px; }
+.receipt .rc-item { margin-bottom: 3px; }
+.labels { display: grid; grid-template-columns: repeat(3, 62mm); gap: 3mm; }
+.label { width: 62mm; height: 30mm; border: 1px dashed #aaa; padding: 2mm 3mm; text-align: center; overflow: hidden; page-break-inside: avoid; box-sizing: border-box; }
+.label .lb-name { font-size: 10px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.label .lb-price { font-size: 10px; }
+.label .lb-code { font-size: 9px; letter-spacing: 1px; }
+.bc-svg { width: 100%; height: 11mm; display: block; }
+@media print {
+  body.printing.thermal #print-root { padding: 0; width: 72mm; }
+}
+
+.pw-btn:hover { background: #e4efff !important; color: #1f6fd6 !important; }
+.sidebar-foot .user-box { gap: 4px; }
+.user-meta { margin-left: 6px; }
+#lang-btn { position: fixed; top: 10px; right: 14px; z-index: 60; padding: 6px 14px; border-radius: 999px; border: 1px solid #c9d8ee; background: #fff; color: #2a5bd7; font-weight: 700; cursor: pointer; font-size: 13px; }
+#lang-btn:hover { background: #e4efff; }
+body.lang-ur { font-family: 'Segoe UI', 'Noto Naskh Arabic', Tahoma, Arial, sans-serif; }
+body.lang-ur .nav a span, body.lang-ur .nav .nav-label { font-size: 14px; letter-spacing: 0; }
+
+.hbar { display: grid; grid-template-columns: minmax(120px, 220px) 1fr minmax(110px, 190px); gap: 12px; align-items: center; padding: 6px 0; }
+.hb-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hb-track { background: #e9f0fb; border-radius: 999px; height: 12px; overflow: hidden; }
+.hb-fill { background: linear-gradient(90deg, #2a6bd6, #4c8cf0); height: 100%; border-radius: 999px; }
+.hb-val { font-size: 13px; text-align: right; white-space: nowrap; }
+@media (max-width: 700px) { .hbar { grid-template-columns: 1fr; gap: 4px; } .hb-val { text-align: left; } }

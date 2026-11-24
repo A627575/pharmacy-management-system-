@@ -103,10 +103,16 @@ namespace Pharmacy.Controllers
 			var orders = await _context.Orders.AsNoTracking()
 				.Where(o => o.CustomerId == id)
 				.OrderByDescending(o => o.CreatedAt).Take(50)
-				.Select(o => new { o.Id, o.OrderNo, o.CreatedAt, o.TotalAmount, Status = o.Status.ToString() })
+				.Select(o => new { o.Id, o.OrderNo, o.CreatedAt, o.TotalAmount, o.Status, Lines = o.Items.Select(i => new { i.MedicineName, i.Quantity }).ToList() })
 				.ToListAsync();
+			var orderRows = orders.Select(o => new
+			{
+				o.Id, o.OrderNo, o.CreatedAt, o.TotalAmount,
+				Status = o.Status.ToString(),
+				Items = o.Lines.Select(i => i.MedicineName + " x" + i.Quantity).ToList()
+			}).ToList();
 
-			return Ok(new { c.Id, c.Name, c.Phone, c.Address, Balance = running, Ledger = ledger, Orders = orders });
+			return Ok(new { c.Id, c.Name, c.Phone, c.Address, Balance = running, Ledger = ledger, Orders = orderRows });
 		}
 
 		// POST api/Customers/5/payment : customer pays back part of his udhaar

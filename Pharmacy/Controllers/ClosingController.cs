@@ -73,7 +73,26 @@ namespace Pharmacy.Controllers
 			var d = (date ?? DateTime.Today).Date;
 			var existing = await _context.DailyClosings.AsNoTracking().FirstOrDefaultAsync(c => c.Date == d);
 			var calc = await CalculateAsync(d);
-			return Ok(new { Calculated = calc, Closed = existing });
+
+			// the same day split by the staff member who made the bills (so each cashier's drawer can be checked)
+			var dayOrders = await _context.Orders.AsNoTracking().Include(o => o.Payments).Include(o => o.User)
+				.Where(o => o.IsWalkIn && o.Status == OrderStatus.Delivered && o.CreatedAt >= d && o.CreatedAt < d.AddDays(1))
+				.ToListAsync();
+			var byCashier = dayOrders
+				.GroupBy(o => o.User != null && !string.IsNullOrEmpty(o.User.UserName) ? o.User.UserName! : "staff")
+				.Select(g => new
+				{
+					Cashier = g.Key,
+					Bills = g.Count(),
+					TotalSales = g.Sum(o => o.TotalAmount),
+					Cash = g.Sum(o => o.Payments.Count > 0 ? o.Payments.Where(p => p.Method == "Cash").Sum(p => p.Amount) : (o.PaymentMethod == "Card" ? 0m : o.TotalAmount)),
+					Card = g.Sum(o => o.Payments.Count > 0 ? o.Payments.Where(p => p.Method == "Card").Sum(p => p.Amount) : (o.PaymentMethod == "Card" ? o.TotalAmount : 0m)),
+					Bank = g.Sum(o => o.Payments.Where(p => p.Method == "BankTransfer").Sum(p => p.Amount)),
+					Credit = g.Sum(o => o.Payments.Count > 0 ? o.TotalAmount - o.AmountPaid : 0m)
+				})
+				.OrderByDescending(x => x.TotalSales).ToList();
+
+			return Ok(new { Calculated = calc, Closed = existing, ByCashier = byCashier });
 		}
 
 		// POST api/Closing : save the day (once per date)

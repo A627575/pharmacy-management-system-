@@ -182,6 +182,22 @@ namespace Pharmacy.Controllers
 			return Ok("Account enabled.");
 		}
 
+		// POST api/Auth/change-password : any logged-in user changes his own password
+		[HttpPost("change-password")]
+		[Authorize]
+		public async Task<IActionResult> ChangePassword([FromBody] ChangePasswordDto dto)
+		{
+			var user = await _userManager.FindByNameAsync(User.Identity?.Name ?? "");
+			if (user == null) return NotFound("User not found.");
+
+			var result = await _userManager.ChangePasswordAsync(user, dto.CurrentPassword, dto.NewPassword);
+			if (!result.Succeeded)
+				return BadRequest(string.Join(" # ", result.Errors.Select(e => e.Description)));
+
+			await _context.AuditAsync(User.Identity?.Name, "Password changed", user.UserName ?? "");
+			return Ok("Password changed.");
+		}
+
 		// POST api/Auth/staff/{userName}/reset-password
 		[HttpPost("staff/{userName}/reset-password")]
 		[Authorize(Roles = StaticUserRoles.ADMIN)]
@@ -209,12 +225,26 @@ namespace Pharmacy.Controllers
 				return Unauthorized("Invalid Credentials");
 
 			if (await _userManager.IsLockedOutAsync(user))
+			{
+				var until = user.LockoutEnd;
+				if (until.HasValue && until.Value < DateTimeOffset.UtcNow.AddYears(1))
+				{
+					var mins = Math.Max(1, (int)Math.Ceiling((until.Value - DateTimeOffset.UtcNow).TotalMinutes));
+					return Unauthorized("Too many wrong passwords. Try again in " + mins + " minute(s).");
+				}
 				return Unauthorized("This account is disabled. Contact the administrator.");
+			}
 
 			var isPasswordCorrect = await _userManager.CheckPasswordAsync(user, loginDto.Password);
 
 			if (!isPasswordCorrect)
+			{
+				// too many wrong passwords lock the account for a few minutes (see Lockout settings in Program.cs)
+				await _userManager.AccessFailedAsync(user);
 				return Unauthorized("Invalid Credentials");
+			}
+
+			await _userManager.ResetAccessFailedCountAsync(user);
 
 			var userRoles = await _userManager.GetRolesAsync(user);
 			var authClaims = new List<Claim>
@@ -252,7 +282,7 @@ namespace Pharmacy.Controllers
 			var tokenObject = new JwtSecurityToken(
 					issuer: _configuration["JWT:ValidIssuer"],
 					audience: _configuration["JWT:ValidAudience"],
-					expires: DateTime.Now.AddHours(1),
+					expires: DateTime.Now.AddHours(double.TryParse(_configuration["JWT:ExpiryHours"], out var hrs) && hrs > 0 ? hrs : 12),
 					claims: claims,
 					signingCredentials: new SigningCredentials(authSecret, SecurityAlgorithms.HmacSha256)
 				);

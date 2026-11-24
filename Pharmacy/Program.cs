@@ -80,10 +80,16 @@ builder.Services.Configure<IdentityOptions>(options =>
     options.Password.RequireUppercase = false;
     options.Password.RequireNonAlphanumeric = false;
     options.SignIn.RequireConfirmedEmail = false;
+    options.Lockout.AllowedForNewUsers = true;
+    options.Lockout.MaxFailedAccessAttempts = 5;
+    options.Lockout.DefaultLockoutTimeSpan = TimeSpan.FromMinutes(5);
 });
 
 // Add Repositories
 builder.Services.AddScoped(typeof(IDataRepo<>), typeof(DataRepo<>));
+
+// Automatic daily database backup
+builder.Services.AddHostedService<Pharmacy.Services.DailyBackupService>();
 
 // Add Authentication and JwtBearer
 builder.Services
