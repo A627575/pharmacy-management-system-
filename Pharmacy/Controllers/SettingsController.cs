@@ -43,6 +43,8 @@ namespace Pharmacy.Controllers
 			s.LowStockThreshold = dto.LowStockThreshold;
 			s.ExpiryAlertDays = dto.ExpiryAlertDays;
 			s.ReceiptFooter = string.IsNullOrWhiteSpace(dto.ReceiptFooter) ? null : dto.ReceiptFooter.Trim();
+			s.PaymentInfo = string.IsNullOrWhiteSpace(dto.PaymentInfo) ? null : dto.PaymentInfo.Trim();
+			if (s.PaymentInfo != null && s.PaymentInfo.Length > 500) s.PaymentInfo = s.PaymentInfo.Substring(0, 500);
 			await _context.SaveChangesAsync();
 			await _context.AuditAsync(User.Identity?.Name, "Settings changed", s.ShopName + ", tax " + s.TaxPercent + "%");
 			return Ok(s);

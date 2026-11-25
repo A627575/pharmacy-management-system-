@@ -44,7 +44,7 @@ namespace Pharmacy.Controllers
                 m.ManufacturerId == manufacturerId);
             if ( duplicate )
                 return "This medicine (same name, strength, form and company) is already in the catalog.";
-
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                
             var barcode = string.IsNullOrWhiteSpace(dto.Barcode) ? null : dto.Barcode.Trim();
             if ( barcode != null && await _context.medicines.AnyAsync(m => m.Id != excludeId && m.Barcode == barcode) )
                 return "This barcode is already used by another medicine.";

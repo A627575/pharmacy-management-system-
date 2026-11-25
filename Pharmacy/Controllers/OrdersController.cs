@@ -187,6 +187,9 @@ namespace Pharmacy.Controllers
 			if (staff == null)
 				return Unauthorized();
 
+			var doctorName = string.IsNullOrWhiteSpace(dto.DoctorName) ? null : dto.DoctorName.Trim();
+			if (doctorName != null && doctorName.Length > 100) doctorName = doctorName.Substring(0, 100);
+
 			var settings = await _context.GetSettingsAsync();
 			var taxPercent = dto.TaxPercent ?? settings.TaxPercent;
 			if (taxPercent < 0 || taxPercent > 100)
@@ -226,6 +229,7 @@ namespace Pharmacy.Controllers
 			}
 
 			var paid = payments.Sum(p => p.Amount);
+			var tendered = paid; // what the customer handed over, before change is taken out
 			if (paid > total)
 			{
 				// customer gave more than the bill: the extra is returned as change from cash
@@ -246,6 +250,18 @@ namespace Pharmacy.Controllers
 				await tx.RollbackAsync();
 				return BadRequest("Part payment needs a registered customer (select or add one). Paid " + paid + " of " + total + ".");
 			}
+			if (due > 0 && customer != null && customer.CreditLimit > 0)
+			{
+				var owedNow = await _context.CustomerLedgerEntries
+					.Where(e => e.CustomerId == customer.Id)
+					.SumAsync(e => (decimal?)e.Amount) ?? 0m;
+				if (owedNow + due > customer.CreditLimit)
+				{
+					await tx.RollbackAsync();
+					return BadRequest("Credit limit exceeded for " + customer.Name + ": limit " + customer.CreditLimit +
+						", already owes " + owedNow + ", this bill adds " + due + ". Take more cash or raise the limit.");
+				}
+			}
 
 			var order = new Order
 			{
@@ -259,7 +275,9 @@ namespace Pharmacy.Controllers
 				IsWalkIn = true,
 				PaymentMethod = payments.Count == 0 ? "Credit" : string.Join("+", payments.Select(p => p.Method).Distinct()),
 				PrescriptionStatus = needsRx.Count > 0 ? PrescriptionStatus.Approved : PrescriptionStatus.NotRequired,
-				PrescriptionNote = needsRx.Count > 0 ? "Checked at the counter by " + staff.UserName : null,
+				PrescriptionNote = (needsRx.Count > 0 || doctorName != null)
+					? "Checked at the counter by " + staff.UserName + (doctorName != null ? " | Doctor: " + doctorName : "")
+					: null,
 				Items = allocation.Items,
 				Subtotal = subtotal,
 				DiscountAmount = discount,
@@ -267,6 +285,7 @@ namespace Pharmacy.Controllers
 				TaxAmount = tax,
 				TotalAmount = total,
 				AmountPaid = paid,
+				AmountReceived = tendered,
 				Payments = payments.Select(p => new SalePayment { Method = p.Method, Amount = p.Amount, PaidAt = DateTime.Now }).ToList()
 			};
 
@@ -330,7 +349,13 @@ namespace Pharmacy.Controllers
 				query = query.Where(o => o.Status == parsed);
 
 			var orders = await query.OrderByDescending(o => o.CreatedAt).ToListAsync();
-			return Ok(orders.Select(ToSummary));
+			var stillDue = await StillDueAsync(orders.Where(o => o.CustomerId != null && o.IsWalkIn).Select(o => o.CustomerId!.Value));
+			return Ok(orders.Select(o =>
+			{
+				var s = ToSummary(o);
+				s.DueNow = stillDue.TryGetValue(o.Id, out var d) ? d : 0m;
+				return s;
+			}));
 		}
 
 		// GET api/Orders/5 : the bill
@@ -346,6 +371,11 @@ namespace Pharmacy.Controllers
 				return NotFound("Order not found.");
 
 			var detail = ToDetail(order);
+			if (order.IsWalkIn && order.CustomerId != null && detail.DueAmount > 0)
+			{
+				var stillDue = await StillDueAsync(new[] { order.CustomerId.Value });
+				detail.DueAmount = stillDue.TryGetValue(order.Id, out var d) ? d : 0m;
+			}
 			detail.HasReturns = await _context.SaleReturns.AnyAsync(r => r.OrderId == id);
 			return Ok(detail);
 		}
@@ -615,6 +645,41 @@ namespace Pharmacy.Controllers
 			return (items, null);
 		}
 
+		// Customer payments are saved in the ledger, not on a bill. To show which bills are still unpaid, the
+		// customer's current balance is matched against his credit bills newest-first (so the oldest get cleared first).
+		private async Task<Dictionary<int, decimal>> StillDueAsync(IEnumerable<int> customerIds)
+		{
+			var result = new Dictionary<int, decimal>();
+			var ids = customerIds.Distinct().ToList();
+			if (ids.Count == 0) return result;
+
+			var balances = await _context.CustomerLedgerEntries.AsNoTracking()
+				.Where(e => ids.Contains(e.CustomerId))
+				.GroupBy(e => e.CustomerId)
+				.Select(g => new { Id = g.Key, Sum = g.Sum(x => x.Amount) })
+				.ToListAsync();
+
+			var bills = await _context.Orders.AsNoTracking()
+				.Where(o => o.CustomerId != null && ids.Contains(o.CustomerId.Value) && o.IsWalkIn && o.Status != OrderStatus.Cancelled)
+				.ToListAsync();
+
+			foreach (var b in balances)
+			{
+				var remaining = b.Sum > 0 ? b.Sum : 0m;
+				var credit = bills
+					.Where(o => o.CustomerId == b.Id && o.TotalAmount > PaidOf(o))
+					.OrderByDescending(o => o.CreatedAt);
+				foreach (var o in credit)
+				{
+					var due = o.TotalAmount - PaidOf(o);
+					var take = due < remaining ? due : remaining;
+					result[o.Id] = take;
+					remaining -= take;
+				}
+			}
+			return result;
+		}
+
 		private static OrderSummaryDto ToSummary(Order o) => new OrderSummaryDto
 		{
 			Id = o.Id,
@@ -655,6 +720,8 @@ namespace Pharmacy.Controllers
 			TaxPercent = o.TaxPercent,
 			TaxAmount = o.TaxAmount,
 			DueAmount = o.IsWalkIn ? o.TotalAmount - PaidOf(o) : 0,
+			AmountReceived = o.AmountReceived,
+			ChangeGiven = o.IsWalkIn && o.AmountReceived > PaidOf(o) ? o.AmountReceived - PaidOf(o) : 0,
 			CustomerId = o.CustomerId,
 			Payments = o.Payments == null ? new List<PaymentDto>() : o.Payments.Select(p => new PaymentDto { Method = p.Method, Amount = p.Amount }).ToList(),
 			Phone = o.Phone,

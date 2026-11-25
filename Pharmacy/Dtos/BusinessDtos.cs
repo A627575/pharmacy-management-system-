@@ -5,6 +5,8 @@ namespace Pharmacy.Dtos
 		public string Name { get; set; } = string.Empty;
 		public string? Phone { get; set; }
 		public string? Address { get; set; }
+		// null = leave unchanged (on edit) / no limit (on create); 0 = no limit
+		public decimal? CreditLimit { get; set; }
 	}
 
 	public class CustomerPaymentInput
@@ -27,6 +29,14 @@ namespace Pharmacy.Dtos
 		// true = goods are good and go back on the shelf; false = damaged/expired, written off
 		public bool Restock { get; set; } = true;
 		public List<ReturnLineInput> Items { get; set; } = new();
+	}
+
+	// open packs (strips) so single tablets can be sold
+	public class BreakPackInput
+	{
+		public int Packs { get; set; } = 1;
+		public int UnitsPerPack { get; set; }
+		public decimal? LoosePrice { get; set; }
 	}
 
 	public class StockAdjustInput
@@ -97,5 +107,6 @@ namespace Pharmacy.Dtos
 		public int LowStockThreshold { get; set; }
 		public int ExpiryAlertDays { get; set; }
 		public string? ReceiptFooter { get; set; }
+		public string? PaymentInfo { get; set; }
 	}
 }

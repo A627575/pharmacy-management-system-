@@ -5,7 +5,7 @@
   // ------------------------------------------------------------------ constants
   const API = '/api';
   const SHOP_NAME = 'Ali Pharmacy';
-  const COUNTER_ONLY = true; // online shop and customer registration are hidden (code is kept)
+  const COUNTER_ONLY = false; // true = hide the online shop and customer registration (counter only)
   const TOKEN_KEY = 'pharmacy.token';
   const ROLE_CLAIM = 'http://schemas.microsoft.com/ws/2008/06/identity/claims/role';
   const NAME_CLAIM = 'http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name';
@@ -25,7 +25,7 @@
   const isStaff = () => hasAny(STAFF_ALL);
 
   // shop details, tax and alert limits (loaded from the server after login)
-  const settings = { shopName: SHOP_NAME, address: '', phone: '', taxPercent: 0, lowStockThreshold: 10, expiryAlertDays: 90, receiptFooter: '' };
+  const settings = { shopName: SHOP_NAME, address: '', phone: '', taxPercent: 0, lowStockThreshold: 10, expiryAlertDays: 90, receiptFooter: '', paymentInfo: '' };
   function applySettings(v) {
     if (!v) return;
     Object.assign(settings, v);
@@ -993,10 +993,31 @@
   const rxBadge = (s) => (s === 'NotRequired' ? '<span class="muted">-</span>'
     : badge('Rx ' + s, s === 'Approved' ? 'ok' : s === 'Rejected' ? 'danger' : 'warn'));
 
+  // After a return the bill shows only what the customer kept: remaining items and re-calculated totals.
+  // (discount and tax shrink in the same proportion as the refund, the same rule Sales Returns uses)
+  function netBill(o) {
+    if (!o.items || !o.items.some((i) => i.returnedQuantity > 0)) return o;
+    const r2 = (n) => Math.round(n * 100) / 100;
+    const items = o.items
+      .map((i) => Object.assign({}, i, { quantity: i.quantity - i.returnedQuantity, lineTotal: r2(i.unitPrice * (i.quantity - i.returnedQuantity)), returnedQuantity: 0, hadReturn: true }))
+      .filter((i) => i.quantity > 0);
+    const sub0 = o.subtotal > 0 ? o.subtotal : o.items.reduce((s, i) => s + i.unitPrice * i.quantity, 0);
+    const netSub = r2(items.reduce((s, i) => s + i.lineTotal, 0));
+    const f = sub0 > 0 ? netSub / sub0 : 0;
+    const returnedItems = o.items.filter((i) => i.returnedQuantity > 0)
+      .map((i) => ({ medicineName: i.medicineName, quantity: i.returnedQuantity, unitPrice: i.unitPrice, value: r2(i.unitPrice * i.returnedQuantity) }));
+    return Object.assign({}, o, {
+      returnedItems,
+      items, subtotal: netSub, discountAmount: r2(o.discountAmount * f), taxAmount: r2(o.taxAmount * f),
+      totalAmount: r2(o.totalAmount * f), originalTotal: o.totalAmount, revised: true,
+    });
+  }
+
   function billHtml(o) {
+    o = netBill(o);
     const rows = o.items.map((i) =>
-      '<tr><td>' + esc(i.medicineName) + (i.returnedQuantity ? '<div class="muted">returned: ' + i.returnedQuantity + '</div>' : '') + '</td><td class="muted">' +
-      i.batches.map((b) => esc(b.batchNo) + ' (exp ' + fmtDate(b.expiryDate) + ') x' + b.quantity).join('<br>') +
+      '<tr><td>' + esc(i.medicineName) + '</td><td class="muted">' +
+      i.batches.map((b) => esc(b.batchNo) + ' (exp ' + fmtDate(b.expiryDate) + ')' + (i.hadReturn ? '' : ' x' + b.quantity)).join('<br>') +
       '</td><td class="num">' + i.quantity + '</td><td class="num">' + money(i.unitPrice) +
       '</td><td class="num">' + money(i.lineTotal) + '</td></tr>').join('');
     const line = (label, value) => '<div class="bill-total">' + label + ' <strong>' + value + '</strong></div>';
@@ -1004,7 +1025,7 @@
     return '<div class="bill">' +
       '<div class="bill-head"><div><h2>' + esc(settings.shopName) + '</h2>' +
         '<div class="muted">' + esc([settings.address, settings.phone].filter(Boolean).join(' | ')) + '</div>' +
-        '<div class="muted">Invoice / Bill</div></div>' +
+        '<div class="muted">Invoice / Bill' + (o.revised ? ' - revised after return' : '') + '</div></div>' +
       '<div class="bill-meta"><strong>' + esc(o.orderNo) + '</strong><div>' + fmtDateTime(o.createdAt) + '</div>' +
       '<div>' + orderBadge(o.status) + '</div></div></div>' +
       '<div class="bill-info">' +
@@ -1022,7 +1043,14 @@
       (o.discountAmount ? line('Discount', '- ' + money(o.discountAmount)) : '') +
       (o.taxAmount ? line('Tax (' + o.taxPercent + '%)', money(o.taxAmount)) : '') +
       line('Grand total', money(o.totalAmount)) +
+      (o.revised ? '<div class="bill-total muted" style="font-size:13px">Original bill was ' + money(o.originalTotal) + '; ' + money(o.originalTotal - o.totalAmount) + ' returned</div>' +
+        '<h4 style="margin:12px 0 6px">Returned by the customer</h4>' +
+        '<div class="table-wrap"><table><thead><tr><th>Medicine</th><th class="num">Qty</th><th class="num">Price</th><th class="num">Value</th></tr></thead><tbody>' +
+        o.returnedItems.map((i) => '<tr><td>' + esc(i.medicineName) + '</td><td class="num">' + i.quantity + '</td><td class="num">' + money(i.unitPrice) + '</td><td class="num">' + money(i.value) + '</td></tr>').join('') +
+        '</tbody></table></div>' : '') +
+      (o.isWalkIn && o.changeGiven > 0 ? line('Amount received', money(o.amountReceived)) + line('Change returned', money(o.changeGiven)) : '') +
       (o.isWalkIn ? line('Paid', money(o.amountPaid)) : '') +
+      (o.revised && o.isWalkIn && o.amountPaid > o.totalAmount ? line('Refunded to customer', money(o.amountPaid - o.totalAmount)) : '') +
       (o.isWalkIn && o.dueAmount > 0 ? line('Balance due (udhaar)', money(o.dueAmount)) : '') +
       (settings.receiptFooter ? '<p class="muted" style="text-align:center;margin-top:14px">' + esc(settings.receiptFooter) + '</p>' : '') +
       '</div>';
@@ -1120,6 +1148,7 @@
 
   // ---- thermal (80mm) receipt, WhatsApp link, Code128 barcode
   function receiptHtml(o) {
+    o = netBill(o);
     const row = (a, b, bold) => '<div class="rc-row' + (bold ? ' rc-bold' : '') + '"><span>' + a + '</span><span>' + b + '</span></div>';
     const items = o.items.map((i) =>
       '<div class="rc-item"><div>' + esc(i.medicineName) + '</div>' + row(i.quantity + ' x ' + money(i.unitPrice), money(i.lineTotal))).join('');
@@ -1133,6 +1162,10 @@
       (o.discountAmount ? row('Discount', '- ' + money(o.discountAmount)) : '') +
       (o.taxAmount ? row('Tax (' + o.taxPercent + '%)', money(o.taxAmount)) : '') +
       row('TOTAL', money(o.totalAmount), true) +
+      (o.revised ? '<div class="rc-center">Revised after return (was ' + money(o.originalTotal) + ')</div>' +
+        '<hr><div>Returned:</div>' + o.returnedItems.map((i) => row(esc(i.medicineName) + ' x' + i.quantity, money(i.value))).join('') : '') +
+      (o.revised && o.isWalkIn && o.amountPaid > o.totalAmount ? row('Refunded', money(o.amountPaid - o.totalAmount)) : '') +
+      (o.isWalkIn && o.changeGiven > 0 ? row('Received', money(o.amountReceived)) + row('Change', money(o.changeGiven), true) : '') +
       (o.isWalkIn ? row('Paid', money(o.amountPaid)) : '') +
       (o.isWalkIn && o.dueAmount > 0 ? row('Balance due', money(o.dueAmount), true) : '') +
       (pays ? '<div class="rc-center">' + pays + '</div>' : '') + '<hr>' +
@@ -1164,6 +1197,8 @@
     else if (d.startsWith('0')) d = '92' + d.slice(1);
     return d;
   }
+  // "how to pay" lines from Settings, added to payment reminders
+  const payHelp = () => (settings.paymentInfo ? '\n\nYou can pay from home:\n' + settings.paymentInfo + '\nPlease send us the payment screenshot or transaction ID after paying.' : '');
   const whatsappUrl = (phone, text) => 'https://wa.me/' + waNumber(phone) + '?text=' + encodeURIComponent(text);
 
   const C128 = ['212222','222122','222221','121223','121322','131222','122213','122312','132212','221213','221312','231212','112232','122132','122231','113222','123122','123221','223211','221132','221231','213212','223112','312131','311222','321122','321221','312212','322112','322211','212123','212321','232121','111323','131123','131321','112313','132113','132311','211313','231113','231311','112133','112331','132131','113123','113321','133121','313121','211331','231131','213113','213311','213131','311123','311321','331121','312113','312311','332111','314111','221411','431111','111224','111422','121124','121421','141122','141221','112214','112412','122114','122411','142112','142211','241211','221114','413111','241112','134111','111242','121142','121241','114212','124112','124211','411212','421112','421211','212141','214121','412121','111143','111341','131141','114113','114311','411113','411311','113141','114131','311141','411131','211412','211214','211232','2331112'];
@@ -1211,6 +1246,7 @@
         { h: 'Medicine', cell: (i) => '<strong>' + esc(i.medicineName) + '</strong>' },
         { h: 'Sold', cls: 'num', cell: (i) => i.quantity },
         { h: 'Already returned', cls: 'num', cell: (i) => i.returnedQuantity },
+        { h: 'Can still return', cls: 'num', cell: (i) => '<strong>' + (i.quantity - i.returnedQuantity) + '</strong>' },
         { h: 'Price', cls: 'num', cell: (i) => money(i.unitPrice) },
         { h: 'Return qty', cls: 'num', cell: (i) => '<input type="number" min="0" max="' + (i.quantity - i.returnedQuantity) +
           '" value="0" data-ret="' + i.orderItemId + '" style="width:80px;margin:0">' },
@@ -1271,10 +1307,12 @@
       switch (b.dataset.bill) {
         case 'print': printBill(o, false); break;
         case 'print80': printBill(o, true); break;
-        case 'wa':
-          window.open(whatsappUrl(o.phone, settings.shopName + '\nBill ' + o.orderNo + '\nTotal: ' + money(o.totalAmount) +
-            (o.isWalkIn ? '\nPaid: ' + money(o.amountPaid) : '') + (o.dueAmount > 0 ? '\nBalance due: ' + money(o.dueAmount) : '') + '\nThank you!'), '_blank');
+        case 'wa': {
+          const nb = netBill(o);
+          window.open(whatsappUrl(o.phone, settings.shopName + '\nBill ' + o.orderNo + (nb.revised ? ' (revised after return)' : '') + '\nTotal: ' + money(nb.totalAmount) +
+            (o.isWalkIn ? '\nPaid: ' + money(o.amountPaid) : '') + (o.dueAmount > 0 ? '\nBalance due: ' + money(o.dueAmount) + payHelp() : '') + '\nThank you!'), '_blank');
           break;
+        }
         case 'rx': showPrescription(o.id); break;
         case 'return': openReturn(o, m, onChange); break;
         case 'approve': await run(base + '/prescription/review', { approve: true }, 'Prescription approved.'); break;
@@ -1466,6 +1504,7 @@
     const sale = new Map(); // medicineId -> { id, name, price, rx, max, qty }
     let q = '';
     let rxChecked = false;
+    let doctor = '';
     let custId = '';
     let discount = 0;
     let taxPct = Number(settings.taxPercent) || 0;
@@ -1480,15 +1519,58 @@
       '<option value="' + c.id + '"' + (String(c.id) === String(custId) ? ' selected' : '') + '>' + esc(c.name) +
       (c.phone ? ' - ' + esc(c.phone) : '') + (c.balance > 0 ? ' (owes ' + money(c.balance) + ')' : '') + '</option>').join('');
 
+    // Two columns: medicines to pick on the left, customer + bill always visible on the right (no scrolling to the bottom).
     view().innerHTML =
-      '<div class="card"><div class="grid-3">' +
-        '<label>Customer<select id="c-cust">' + custOptions() + '</select></label>' +
-        '<label class="walk">Name (optional)<input id="c-name" maxlength="200" placeholder="Walk-in customer"></label>' +
-        '<label class="walk">Phone (optional)<input id="c-phone" maxlength="30"></label>' +
-      '</div><div style="margin-top:10px"><button type="button" class="btn ghost small" id="c-newcust">+ New customer (needed for udhaar / credit)</button></div></div>' +
-      pageHead('1. Add medicines', '<input id="c-search" type="search" style="min-width:300px" placeholder="Search name, generic, company - or scan barcode and press Enter">') +
-      '<div class="card flush" id="c-list"></div>' +
-      '<div class="card" id="c-bill"></div>';
+      '<div class="pos-grid">' +
+        '<div class="pos-left">' +
+          pageHead('1. Add medicines', '<button type="button" class="btn ghost small" id="c-held"></button>' +
+            '<input id="c-search" type="search" style="min-width:260px" placeholder="Search name, generic, company - or scan barcode and press Enter">') +
+          '<div class="card flush" id="c-list"></div>' +
+        '</div>' +
+        '<div class="pos-right">' +
+          '<div class="card pos-cust"><div class="grid-2">' +
+            '<label style="grid-column:1/-1">Customer<select id="c-cust">' + custOptions() + '</select></label>' +
+            '<label class="walk">Name (optional)<input id="c-name" maxlength="200" placeholder="Walk-in customer"></label>' +
+            '<label class="walk">Phone (optional)<input id="c-phone" maxlength="30"></label>' +
+            '<label style="grid-column:1/-1">Doctor name (from prescription, optional)<input id="c-doctor" maxlength="100" placeholder="Dr. ..."></label>' +
+          '</div><div style="margin-top:8px"><button type="button" class="btn ghost small" id="c-newcust">+ New customer (needed for udhaar / credit)</button></div></div>' +
+          '<div class="card" id="c-bill"></div>' +
+        '</div>' +
+      '</div>';
+
+    const isLoose = (m) => /\(loose\)$/i.test(m.name);
+
+    // Tablets/capsules/sachets come in a pack (strip) but can also be sold by the piece.
+    // How many pieces are in one pack, or 0 when this medicine is not sold by the piece.
+    function packUnits(m) {
+      if (isLoose(m) || !/tablet|capsule|sachet|suppositor/i.test(m.dosageForm || '')) return 0;
+      const n = parseInt((String(m.packSize || '').match(/\d+/) || ['0'])[0], 10);
+      return n > 1 ? n : 0;
+    }
+    const pieceCost = (m) => Math.round(m.price / packUnits(m) * 100) / 100;
+
+    // Adds N single pieces. The pieces live in a "<name> (loose)" item; when it has too few, whole packs are opened from the shelf automatically.
+    async function addPieces(m, qty) {
+      const per = packUnits(m);
+      const looseName = (m.name + ' (loose)').toLowerCase();
+      const find = () => items.find((x) => x.name.toLowerCase() === looseName);
+      let loose = find();
+      const onBill = loose && sale.has(loose.id) ? sale.get(loose.id).qty : 0;
+      const need = qty + onBill - (loose ? loose.availableQuantity : 0);
+      if (need > 0) {
+        const packs = Math.ceil(need / per);
+        if (packs > m.availableQuantity) { toast('Only ' + m.availableQuantity + ' pack(s) of ' + m.name + ' in stock.', 'error'); return false; }
+        if (packs > 50) { toast('That is too many pieces at once. Add fewer than ' + (50 * per) + '.', 'error'); return false; }
+        const r = await attempt(() => api('/Catalog/' + m.id + '/break-pack', { method: 'POST',
+          body: { packs, unitsPerPack: per, loosePrice: loose ? null : pieceCost(m) } }));
+        if (!r) return false;
+        items = await apiList('/Catalog');
+        drawList();
+        loose = find();
+      }
+      if (!loose || !loose.inStock) { toast('Pieces of ' + m.name + ' are not available.', 'error'); return false; }
+      return addToSale(loose, qty);
+    }
 
     function drawList() {
       const needle = q.trim().toLowerCase();
@@ -1500,14 +1582,18 @@
       $('#c-list').innerHTML = table([
         { h: 'Medicine', cell: (m) => '<strong>' + esc(m.name) + '</strong>' +
           (m.requiresPrescription ? ' ' + badge('Prescription needed', 'info') : '') +
-          '<div class="muted">' + esc([m.genericName, m.manufacturer, m.packSize].filter(Boolean).join(' · ')) + '</div>' },
+          '<div class="muted">' + esc([m.genericName, m.manufacturer, m.packSize].filter(Boolean).join(' · ')) + '</div>' +
+          (nearExpiry(m) ? '<div>' + badge('Expires ' + fmtDate(m.nearestExpiry) + ' - sell first', 'warn') + '</div>' : '') },
         { h: 'Price', cls: 'num', cell: (m) => money(m.price) },
         { h: 'In stock', cls: 'num', cell: (m) => m.inStock
           ? (m.availableQuantity <= settings.lowStockThreshold ? badge(m.availableQuantity, 'warn') : m.availableQuantity)
           : badge('Out of stock', 'danger') },
         { h: 'Quantity', cls: 'actions', cell: (m) => m.inStock
-          ? '<input type="number" min="1" max="' + m.availableQuantity + '" value="1" data-qty="' + m.id + '" style="width:80px;margin:0 6px 0 0">' +
-            '<button class="btn primary small" data-add="' + m.id + '">Add</button>'
+          ? '<div class="qty-cell">' + (packUnits(m)
+              ? '<select data-unit="' + m.id + '"><option value="pack">Pack - ' + money(m.price) + '</option><option value="piece">Piece - ' + money(pieceCost(m)) + '</option></select>'
+              : '') +
+            '<span class="qty-row"><input type="number" min="1" ' + (packUnits(m) ? '' : 'max="' + m.availableQuantity + '" ') + 'value="1" data-qty="' + m.id + '">' +
+            '<button class="btn primary small" data-add="' + m.id + '">Add</button></span></div>'
           : (m.genericName ? '<button class="btn ghost small" data-sub="' + m.id + '">Substitutes</button>' : '<button class="btn ghost small" disabled>Unavailable</button>') },
       ], rows, needle ? 'No medicine matches your search.' : 'No medicines yet.');
     }
@@ -1548,10 +1634,10 @@
           { h: 'Medicine', cell: (c) => '<strong>' + esc(c.name) + '</strong>' + (c.rx ? ' ' + badge('Rx', 'info') : '') },
           { h: 'Price', cls: 'num', cell: (c) => money(c.price) },
           { h: 'Qty', cls: 'num', cell: (c) => '<input type="number" min="1" max="' + c.max + '" value="' + c.qty +
-            '" data-cqty="' + c.id + '" style="width:80px;margin:0">' },
-          { h: 'Discount (Rs)', cls: 'num', cell: (c) => '<input type="number" min="0" step="0.01" value="' + (c.disc || 0) + '" data-cdisc="' + c.id + '" style="width:90px;margin:0">' },
+            '" data-cqty="' + c.id + '" style="width:64px;margin:0">' },
+          { h: 'Discount (Rs)', cls: 'num', cell: (c) => '<input type="number" min="0" step="0.01" value="' + (c.disc || 0) + '" data-cdisc="' + c.id + '" style="width:72px;margin:0">' },
           { h: 'Total', cls: 'num', cell: (c) => money(c.price * c.qty - Math.min(Math.max(0, Number(c.disc) || 0), c.price * c.qty)) },
-          { h: '', cls: 'actions', cell: (c) => '<button type="button" class="icon-btn danger" data-crm="' + c.id + '" title="Remove">&times;</button>' },
+          { h: '', cls: 'actions', cell: (c) => '<button type="button" class="icon-btn danger" data-crm="' + c.id + '" title="Remove from bill">&times;</button>' },
         ], f.lines, 'No medicine added yet. Search above and press Add.') +
         (f.lines.length
           ? '<div class="bill-total">Subtotal <strong>' + money(f.subtotal) + '</strong></div>' +
@@ -1564,9 +1650,80 @@
             '<div class="toolbar" style="margin-top:12px">' +
               (anyRx ? '<label style="display:flex;gap:8px;align-items:center;min-width:260px"><input type="checkbox" id="c-rx"' +
                 (rxChecked ? ' checked' : '') + '> Prescription checked (customer showed it)</label>' : '') +
+              '<button class="btn ghost" id="c-hold" title="Park this bill and serve the next customer">Hold bill</button>' +
               '<button class="btn primary" id="c-complete">Complete sale and make bill</button>' +
             '</div>'
           : '');
+    }
+
+    // medicine whose earliest sellable batch expires within the alert window
+    function nearExpiry(m) {
+      if (!m.nearestExpiry) return false;
+      const days = (new Date(m.nearestExpiry) - new Date()) / 864e5;
+      return days <= (Number(settings.expiryAlertDays) || 90);
+    }
+
+    // ---- held (parked) bills: kept in this browser only
+    const HELD_KEY = 'ali-pharmacy-held-bills';
+    const readHeld = () => { try { return JSON.parse(localStorage.getItem(HELD_KEY) || '[]'); } catch (_) { return []; } };
+    const writeHeld = (list) => { try { localStorage.setItem(HELD_KEY, JSON.stringify(list)); } catch (_) { toast('Could not save the held bill in this browser.', 'error'); } };
+    function drawHeldBtn() { const b = $('#c-held'); if (b) b.textContent = 'Held bills (' + readHeld().length + ')'; }
+    function holdBill() {
+      const lines = Array.from(sale.values());
+      if (!lines.length) { toast('Nothing to hold.', 'error'); return; }
+      const list = readHeld();
+      list.push({ id: Date.now(), at: new Date().toISOString(), custId, name: $('#c-name').value.trim(), phone: $('#c-phone').value.trim(),
+        doctor, rxChecked, discount, taxPct, lines: lines.map((c) => ({ id: c.id, qty: c.qty, disc: c.disc || 0 })) });
+      writeHeld(list);
+      sale.clear();
+      rxChecked = false; doctor = ''; discount = 0; received = ''; splitCash = ''; splitCard = ''; method = 'Cash';
+      taxPct = Number(settings.taxPercent) || 0;
+      $('#c-name').value = ''; $('#c-phone').value = ''; $('#c-doctor').value = '';
+      custId = ''; $('#c-cust').value = ''; syncWalk();
+      drawBill(); drawHeldBtn();
+      toast('Bill held. Serve the next customer; resume it from "Held bills".', 'ok');
+    }
+    function resumeBill(id) {
+      if (sale.size) { toast('Hold or finish the current bill first.', 'error'); return false; }
+      const list = readHeld();
+      const h = list.find((x) => x.id === id);
+      if (!h) return false;
+      let skipped = 0;
+      h.lines.forEach((l) => {
+        const m = byId(l.id);
+        if (!m || !m.inStock) { skipped++; return; }
+        const qty = Math.min(l.qty, m.availableQuantity);
+        if (qty < l.qty) skipped++;
+        sale.set(m.id, { id: m.id, name: m.name, price: m.price, rx: m.requiresPrescription, max: m.availableQuantity, qty, disc: l.disc || 0 });
+      });
+      custId = h.custId && customers.some((c) => String(c.id) === String(h.custId)) ? String(h.custId) : '';
+      $('#c-cust').value = custId; syncWalk();
+      $('#c-name').value = h.name || ''; $('#c-phone').value = h.phone || '';
+      doctor = h.doctor || ''; $('#c-doctor').value = doctor;
+      rxChecked = !!h.rxChecked; discount = h.discount || 0; taxPct = h.taxPct; received = '';
+      writeHeld(list.filter((x) => x.id !== id));
+      drawBill(); drawHeldBtn();
+      toast(skipped ? 'Bill resumed; ' + skipped + ' item(s) changed or ran out of stock.' : 'Bill resumed.', skipped ? 'error' : 'ok');
+      return true;
+    }
+    function showHeld() {
+      const list = readHeld();
+      const m = modal({
+        title: 'Held bills', hideFooter: true, wide: true,
+        body: table([
+          { h: 'Held at', cell: (h) => fmtDateTime(h.at) },
+          { h: 'Customer', cell: (h) => esc(h.name || (h.custId ? (customers.find((c) => String(c.id) === String(h.custId)) || {}).name : '') || 'Walk-in') },
+          { h: 'Items', cell: (h) => '<span class="muted">' + esc(h.lines.map((l) => (byId(l.id) ? byId(l.id).name : '?') + ' x' + l.qty).join(', ')) + '</span>' },
+          { h: '', cls: 'actions', cell: (h) => '<button class="btn primary small" data-resume="' + h.id + '">Resume</button>' +
+            '<button class="btn ghost small" data-drop="' + h.id + '">Delete</button>' },
+        ], list, 'No held bills.'),
+      });
+      m.wrap.addEventListener('click', (ev) => {
+        const r = ev.target.closest('[data-resume]');
+        if (r && resumeBill(Number(r.dataset.resume))) { m.close(); return; }
+        const d = ev.target.closest('[data-drop]');
+        if (d) { writeHeld(readHeld().filter((x) => x.id !== Number(d.dataset.drop))); drawHeldBtn(); m.close(); showHeld(); }
+      });
     }
 
     function syncWalk() { $$('.walk', view()).forEach((el) => { el.style.display = custId ? 'none' : ''; }); }
@@ -1574,6 +1731,7 @@
     drawList();
     drawBill();
     syncWalk();
+    drawHeldBtn();
     { const s0 = $('#c-search'); if (s0) s0.focus(); }
 
     function addToSale(m, qty) {
@@ -1588,7 +1746,10 @@
       return true;
     }
 
-    view().oninput = (e) => { if (e.target.id === 'c-search') { q = e.target.value; drawList(); } };
+    view().oninput = (e) => {
+      if (e.target.id === 'c-search') { q = e.target.value; drawList(); }
+      if (e.target.id === 'c-doctor') doctor = e.target.value;
+    };
     // Barcode scanners type the code and press Enter: the medicine is added to the bill with quantity 1.
     view().onkeydown = async (e) => {
       if (e.target.id !== 'c-search' || e.key !== 'Enter') return;
@@ -1631,6 +1792,8 @@
       }
     };
     view().onclick = async (e) => {
+      if (e.target.id === 'c-held') { showHeld(); return; }
+      if (e.target.id === 'c-hold') { holdBill(); return; }
       if (e.target.id === 'c-newcust') {
         modal({
           title: 'New customer',
@@ -1654,7 +1817,9 @@
         const input = add.closest('tr').querySelector('[data-qty]');
         const qty = parseInt(input.value, 10);
         if (!m || !Number.isInteger(qty) || qty < 1) { toast('Enter a valid quantity.', 'error'); return; }
-        if (addToSale(m, qty)) input.value = 1;
+        const unit = add.closest('tr').querySelector('[data-unit]');
+        const ok = unit && unit.value === 'piece' ? await addPieces(m, qty) : addToSale(m, qty);
+        if (ok) { const again = add.closest('tr') ? add.closest('tr').querySelector('[data-qty]') : null; if (again) again.value = 1; }
         return;
       }
       const rm = e.target.closest('[data-crm]');
@@ -1679,15 +1844,16 @@
             customerName: $('#c-name').value.trim() || null, phone: $('#c-phone').value.trim() || null,
             paymentMethod: payments.length ? method : 'Credit',
             payments, discountAmount: f.disc, taxPercent: Number(taxPct) || 0,
-            prescriptionChecked: rxChecked,
+            prescriptionChecked: rxChecked, doctorName: doctor.trim() || null,
             items: f.lines.map((c) => ({ medicineId: c.id, quantity: c.qty })),
           },
         }));
         if (!order) { const b = $('#c-complete'); if (b) b.disabled = false; return; }
         toast('Sale completed: ' + order.orderNo, 'ok');
         sale.clear();
-        rxChecked = false; discount = 0; received = ''; splitCash = ''; splitCard = ''; method = 'Cash';
+        rxChecked = false; doctor = ''; discount = 0; received = ''; splitCash = ''; splitCard = ''; method = 'Cash';
         taxPct = Number(settings.taxPercent) || 0;
+        $('#c-doctor').value = '';
         $('#c-name').value = '';
         $('#c-phone').value = '';
         [items, customers] = await Promise.all([apiList('/Catalog'), safeList('/Customers')]);
@@ -1745,7 +1911,7 @@
         { h: 'Type', cell: (o) => (o.isWalkIn ? badge('Counter', 'info') : '<span class="muted">Online</span>') },
         { h: 'Items', cls: 'num', cell: (o) => o.itemCount },
         { h: 'Total', cls: 'num', cell: (o) => money(o.totalAmount) },
-        { h: 'Payment', cell: (o) => esc(payLabel(o.paymentMethod)) + (o.isWalkIn && o.status === 'Delivered' && o.amountPaid < o.totalAmount ? ' ' + badge('Due ' + money(o.totalAmount - o.amountPaid), 'warn') : '') },
+        { h: 'Payment', cell: (o) => esc(payLabel(o.paymentMethod)) + (o.isWalkIn && o.status === 'Delivered' && o.dueNow > 0 ? ' ' + badge('Due ' + money(o.dueNow), 'warn') : '') },
         { h: 'Status', cell: (o) => orderBadge(o.status) },
         { h: 'Prescription', cell: (o) => rxBadge(o.prescriptionStatus) },
         { h: '', cls: 'actions', cell: (o) => {
@@ -1977,6 +2143,7 @@
           { h: 'Phone', cell: (c) => esc(c.phone || '-') },
           { h: 'Address', cell: (c) => esc(c.address || '-') },
           { h: 'Balance (udhaar)', cls: 'num', cell: (c) => (c.balance > 0 ? badge(money(c.balance), 'warn') : money(c.balance)) },
+          { h: 'Credit limit', cls: 'num', cell: (c) => (c.creditLimit > 0 ? money(c.creditLimit) : '<span class="muted">No limit</span>') },
           { h: '', cls: 'actions', cell: (c) =>
             (c.balance > 0 && c.phone ? '<button class="btn ghost small" data-act="wa" data-id="' + c.id + '">WhatsApp reminder</button>' : '') +
             '<button class="btn ghost small" data-act="open" data-id="' + c.id + '">Ledger / history</button>' +
@@ -1985,20 +2152,43 @@
     }
 
     function form(c) {
-      return '<label>Name<input name="name" maxlength="200" required value="' + esc(c ? c.name : '') + '"></label>' +
-        '<div class="grid-2"><label>Phone<input name="phone" maxlength="30" value="' + esc(c ? c.phone || '' : '') + '"></label>' +
-        '<label>Address<input name="address" maxlength="300" value="' + esc(c ? c.address || '' : '') + '"></label></div>';
+      return '<label>Name<input autocomplete="off" name="name" maxlength="200" required value="' + esc(c ? c.name : '') + '"></label>' +
+        '<div class="grid-2"><label>Phone<input autocomplete="off" name="phone" maxlength="30" value="' + esc(c ? c.phone || '' : '') + '"></label>' +
+        '<label>Address<input autocomplete="off" name="address" maxlength="300" value="' + esc(c ? c.address || '' : '') + '"></label></div>' +
+        '<label>Credit limit - most udhaar allowed (Rs, 0 = no limit)<input autocomplete="off" name="creditLimit" type="number" min="0" step="1" value="' + (c && c.creditLimit ? c.creditLimit : 0) + '"></label>';
     }
 
     function openForm(c) {
       modal({
         title: c ? 'Edit customer' : 'New customer', body: form(c),
         onSubmit: async (f) => {
-          const body = { name: f.name.value.trim(), phone: f.phone.value.trim() || null, address: f.address.value.trim() || null };
+          const body = { name: f.name.value.trim(), phone: f.phone.value.trim() || null, address: f.address.value.trim() || null, creditLimit: Math.max(0, Number(f.creditLimit.value) || 0) };
           await api('/Customers' + (c ? '/' + c.id : ''), { method: c ? 'PUT' : 'POST', body });
           toast('Customer saved.', 'ok');
           await load();
         },
+      });
+    }
+
+    // customers who bought 20-45 days ago and have not come back: send a WhatsApp reminder
+    async function openRefills() {
+      const rows = await attempt(() => apiList('/Customers/refills?minDays=20&maxDays=45'));
+      if (!rows) return;
+      const m = modal({
+        title: 'Refill reminders (bought 20-45 days ago, not back since)', wide: true, hideFooter: true,
+        body: table([
+          { h: 'Customer', cell: (r) => '<strong>' + esc(r.name) + '</strong><div class="muted">' + esc(r.phone || 'no phone') + '</div>' },
+          { h: 'Last bought', cell: (r) => fmtDate(r.lastBought) + ' <span class="muted">(' + r.daysAgo + ' days ago)</span>' },
+          { h: 'Medicines', cell: (r) => '<span class="muted">' + esc(r.medicines.join(', ')) + '</span>' },
+          { h: '', cls: 'actions', cell: (r) => (r.phone ? '<button class="btn primary small" data-wa="' + r.customerId + '">WhatsApp</button>' : '') },
+        ], rows, 'No one to remind right now.'),
+      });
+      m.wrap.addEventListener('click', (ev) => {
+        const b = ev.target.closest('[data-wa]');
+        if (!b) return;
+        const r = rows.find((x) => String(x.customerId) === b.dataset.wa);
+        if (r) window.open(whatsappUrl(r.phone, 'Dear ' + r.name + ', this is ' + settings.shopName + '. Your medicines (' + r.medicines.slice(0, 4).join(', ') +
+          ') may be running out. We are ready whenever you need a refill. Thank you!'), '_blank');
       });
     }
 
@@ -2049,6 +2239,7 @@
 
     view().innerHTML =
       pageHead('Customer ledger (udhaar)', '<input id="cust-search" type="search" placeholder="Search name or phone" style="min-width:240px">' +
+        '<button class="btn ghost" data-act="refills">Refill reminders</button>' +
         '<button class="btn primary" data-act="new">+ New customer</button>') +
       '<div class="card flush" id="cust-body"></div>';
     let timer;
@@ -2062,14 +2253,57 @@
       const b = e.target.closest('[data-act]');
       if (!b) return;
       if (b.dataset.act === 'new') openForm(null);
+      if (b.dataset.act === 'refills') openRefills();
       if (b.dataset.act === 'edit') openForm(list.find((c) => String(c.id) === b.dataset.id));
       if (b.dataset.act === 'open') openDetails(b.dataset.id);
       if (b.dataset.act === 'wa') {
         const c = list.find((x) => String(x.id) === b.dataset.id);
         if (c) {
-          window.open(whatsappUrl(c.phone, 'Assalam o Alaikum ' + c.name + ', ' + settings.shopName + ' ki taraf se yaad-dehani: aap ka baqaya udhaar ' +
-            money(c.balance) + ' hai. Meharbani farma kar ada kar dein. Shukriya.'), '_blank');
+          window.open(whatsappUrl(c.phone, 'Dear ' + c.name + ', this is a friendly reminder from ' + settings.shopName + ': your pending balance is ' +
+            money(c.balance) + '. Please pay at your earliest convenience.' + payHelp() + '\n\nThank you!'), '_blank');
         }
+      }
+    };
+    await load();
+  }
+
+  // ------------------------------------------------------------------ reorder list (what to buy)
+  async function viewReorder(live) {
+    let days = 30;
+    let cover = 30;
+    let rows = [];
+
+    view().innerHTML =
+      pageHead('Reorder list (what to buy)', '<button class="btn ghost" id="ro-copy">Copy list</button><button class="btn ghost" id="ro-print">Print</button>') +
+      '<div class="toolbar">' +
+        '<label>Look at sales of last (days)<input id="ro-days" type="number" min="1" max="365" value="' + days + '"></label>' +
+        '<label>Stock should last (days)<input id="ro-cover" type="number" min="1" max="365" value="' + cover + '"></label>' +
+      '</div>' +
+      '<div class="card flush" id="ro-body"><div class="loading">Loading...</div></div>';
+
+    async function load() {
+      rows = await apiList('/Stock/reorder?days=' + days + '&cover=' + cover);
+      if (!live()) return;
+      $('#ro-body').innerHTML = table([
+        { h: 'Medicine', cell: (r) => '<strong>' + esc(r.medicineName) + '</strong>' },
+        { h: 'In stock', cls: 'num', cell: (r) => (r.availableQuantity <= settings.lowStockThreshold ? badge(r.availableQuantity, 'warn') : r.availableQuantity) },
+        { h: 'Sold (' + days + ' days)', cls: 'num', cell: (r) => r.soldQuantity },
+        { h: 'Per day', cls: 'num', cell: (r) => r.perDay },
+        { h: 'Days left', cls: 'num', cell: (r) => (r.daysLeft == null ? '-' : r.daysLeft) },
+        { h: 'Suggested to buy', cls: 'num', cell: (r) => '<strong>' + r.suggestedOrder + '</strong>' },
+      ], rows, 'Nothing needs reordering right now.');
+    }
+
+    view().onchange = (e) => {
+      if (e.target.id === 'ro-days') { days = Math.min(365, Math.max(1, parseInt(e.target.value, 10) || 30)); load(); }
+      if (e.target.id === 'ro-cover') { cover = Math.min(365, Math.max(1, parseInt(e.target.value, 10) || 30)); load(); }
+    };
+    view().onclick = async (e) => {
+      if (e.target.id === 'ro-print') { window.print(); return; }
+      if (e.target.id === 'ro-copy') {
+        const text = rows.filter((r) => r.suggestedOrder > 0).map((r) => r.medicineName + ' - ' + r.suggestedOrder).join('\n');
+        try { await navigator.clipboard.writeText(text); toast('List copied. Paste it in WhatsApp or a note.', 'ok'); }
+        catch (_) { toast('Could not copy. Use Print instead.', 'error'); }
       }
     };
     await load();
@@ -2427,10 +2661,10 @@
     let to = localDate();
     let groupBy = 'day';
     let exporter = null;
-    const tabs = [['sales', 'Sales'], ['profit', 'Profit & loss'], ['top', 'Top medicines'], ['stock', 'Stock value'], ['low', 'Low stock'], ['expiry', 'Expiry']];
+    const tabs = [['sales', 'Sales'], ['profit', 'Profit & loss'], ['top', 'Top medicines'], ['stock', 'Stock value'], ['low', 'Low stock'], ['expiry', 'Expiry'], ['rx', 'Prescription register']];
 
     function shell() {
-      const ranged = ['sales', 'profit', 'top'].includes(tab);
+      const ranged = ['sales', 'profit', 'top', 'rx'].includes(tab);
       view().innerHTML =
         pageHead('Reports', '<button class="btn ghost" id="rp-csv">Export CSV</button><button class="btn ghost" id="rp-print">Print</button>') +
         '<div class="tabs">' + tabs.map(([k, l]) => '<button class="tab ' + (k === tab ? 'active' : '') + '" data-tab="' + k + '">' + l + '</button>').join('') + '</div>' +
@@ -2498,6 +2732,19 @@
             { h: 'Nearest expiry', cell: (r) => fmtDate(r.nearestExpiry) },
           ], d, 'Nothing is low on stock.');
           exporter = ['low-stock.csv', ['Medicine', 'Available'], d.map((r) => [r.medicineName, r.availableQuantity])];
+        } else if (tab === 'rx') {
+          const d = await apiList('/Reports/rx-register' + qs);
+          body.innerHTML = table([
+            { h: 'Date', cell: (r) => fmtDateTime(r.at) },
+            { h: 'Bill', cell: (r) => esc(r.billNo) },
+            { h: 'Customer', cell: (r) => esc(r.customer || '-') + (r.phone ? '<div class="muted">' + esc(r.phone) + '</div>' : '') },
+            { h: 'Medicine', cell: (r) => '<strong>' + esc(r.medicine) + '</strong>' },
+            { h: 'Qty', cls: 'num', cell: (r) => r.quantity },
+            { h: 'Doctor / note', cell: (r) => '<span class="muted">' + esc(r.note || '-') + '</span>' },
+            { h: 'Sold by', cell: (r) => esc(r.staff || '-') },
+          ], d, 'No prescription medicines sold in this period.');
+          exporter = ['prescription-register.csv', ['Date', 'Bill', 'Customer', 'Phone', 'Medicine', 'Qty', 'Doctor/note', 'Sold by'],
+            d.map((r) => [fmtDateTime(r.at), r.billNo, r.customer, r.phone || '', r.medicine, r.quantity, r.note || '', r.staff || ''])];
         } else {
           const d = await apiList('/Reports/expiry');
           body.innerHTML = table([
@@ -2612,6 +2859,7 @@
         '<label>Low stock limit (units)<input name="low" type="number" min="0" step="1" value="' + s.lowStockThreshold + '"></label>' +
         '<label>Expiry alert (days)<input name="days" type="number" min="1" step="1" value="' + s.expiryAlertDays + '"></label></div>' +
         '<label>Text at the bottom of the bill<input name="footer" maxlength="300" value="' + esc(s.receiptFooter || '') + '" placeholder="Thank you! Get well soon."></label>' +
+        '<label>How customers can pay you from home (added to payment reminders)<textarea name="payinfo" maxlength="500" rows="3" placeholder="JazzCash / Easypaisa: 0300-1234567 (Ali Pharmacy)&#10;Bank: HBL, Account 1234-5678, Title: Ali Pharmacy">' + esc(s.paymentInfo || '') + '</textarea></label>' +
         '<div class="form-error" id="set-err" hidden></div>' +
         '<div style="margin-top:12px"><button class="btn primary" type="submit">Save settings</button></div>' +
       '</form>' +
@@ -2653,7 +2901,7 @@
         const res = await api('/Settings', { method: 'PUT', body: {
           shopName: f.shopName.value.trim(), phone: f.phone.value.trim() || null, address: f.address.value.trim() || null,
           taxPercent: Number(f.tax.value), lowStockThreshold: parseInt(f.low.value, 10), expiryAlertDays: parseInt(f.days.value, 10),
-          receiptFooter: f.footer.value.trim() || null,
+          receiptFooter: f.footer.value.trim() || null, paymentInfo: f.payinfo.value.trim() || null,
         } });
         applySettings(res);
         toast('Settings saved.', 'ok');
@@ -2705,6 +2953,7 @@
     po:         { title: 'Purchase Orders',    roles: INV,        render: viewPO },
     receipts:   { title: 'Goods Receipts',     roles: INV,        render: viewReceipts },
     stock:      { title: 'Stock',              roles: INV,        render: viewStock },
+    reorder:    { title: 'Reorder List',       roles: INV,        render: viewReorder },
     adjust:     { title: 'Stock Adjustment',   roles: INV,        render: viewAdjust },
     movements:  { title: 'Stock Movements',    roles: INV,        render: viewMovements },
     supret:     { title: 'Supplier Returns',   roles: INV,        render: viewSupReturns },
@@ -2740,6 +2989,7 @@
     po: '<path d="M7 3h10l3 3v15H4V3z"/><path d="M8 11h8M8 15h8M8 7h4"/>',
     receipts: '<path d="M21 8l-9-5-9 5 9 5z"/><path d="M3 8v8l9 5 9-5V8"/><path d="M12 13v8"/>',
     stock: '<path d="M3 21V9l9-6 9 6v12"/><path d="M8 21v-7h8v7"/>',
+    reorder: '<path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/><path d="M3 21v-5h5"/>',
     adjust: '<path d="M4 6h10M18 6h2M4 12h2M10 12h10M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="8" cy="12" r="2"/><circle cx="18" cy="18" r="2"/>',
     movements: '<path d="M7 7h13l-3-3M17 17H4l3 3"/>',
     supret: '<path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 6 6v2"/>',
@@ -2763,7 +3013,7 @@
       ? [['Overview', ['dashboard']],
          ['Sales', ['counter', 'orders', 'returns', 'ledger']],
          ['Medicine Management', ['medicines', 'categories', 'makers']],
-         ['Purchase & Inventory', ['suppliers', 'po', 'receipts', 'stock', 'adjust', 'movements', 'supret', 'supacc']],
+         ['Purchase & Inventory', ['suppliers', 'po', 'receipts', 'stock', 'reorder', 'adjust', 'movements', 'supret', 'supacc']],
          ['Finance', ['expenses', 'closing', 'reports']],
          ['Customers', COUNTER_ONLY ? [] : ['patients']],
          ['Administration', ['staff', 'roles', 'settings', 'audit']]]

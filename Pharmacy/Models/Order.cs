@@ -66,6 +66,10 @@ namespace Pharmacy.Models
 		[Column(TypeName = "decimal(18,2)")]
 		public decimal AmountPaid { get; set; }
 
+		// cash/amount the customer actually handed over at the counter (can be more than the bill: the rest is change)
+		[Column(TypeName = "decimal(18,2)")]
+		public decimal AmountReceived { get; set; }
+
 		// registered customer (needed for partial payment / credit)
 		public int? CustomerId { get; set; }
 		public Customer? Customer { get; set; }

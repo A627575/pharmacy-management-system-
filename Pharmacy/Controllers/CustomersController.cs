@@ -39,8 +39,51 @@ namespace Pharmacy.Controllers
 				c.Name,
 				c.Phone,
 				c.Address,
+				c.CreditLimit,
 				Balance = balances.TryGetValue(c.Id, out var b) ? b : 0m
 			}));
+		}
+
+		// GET api/Customers/refills?minDays=20&maxDays=45
+		// Registered customers who bought something between minDays and maxDays ago and have not bought since:
+		// a monthly-medicine customer is probably running out, so the shop can remind them.
+		[HttpGet("refills")]
+		public async Task<IActionResult> Refills([FromQuery] int minDays = 20, [FromQuery] int maxDays = 45)
+		{
+			if (minDays < 0) minDays = 0;
+			if (maxDays > 365) maxDays = 365;
+			if (maxDays < minDays) maxDays = minDays;
+			var newest = DateTime.Today.AddDays(-minDays).AddDays(1);
+			var oldest = DateTime.Today.AddDays(-maxDays);
+
+			var orders = await _context.Orders.AsNoTracking()
+				.Include(o => o.Customer)
+				.Include(o => o.Items)
+				.Where(o => o.CustomerId != null && o.Status != OrderStatus.Cancelled && o.CreatedAt >= oldest)
+				.ToListAsync();
+
+			var boughtSince = new HashSet<int>(orders.Where(o => o.CreatedAt >= newest).Select(o => o.CustomerId!.Value));
+
+			var result = orders
+				.Where(o => o.CreatedAt < newest && o.Customer != null && !boughtSince.Contains(o.CustomerId!.Value))
+				.GroupBy(o => o.CustomerId!.Value)
+				.Select(g =>
+				{
+					var last = g.OrderByDescending(o => o.CreatedAt).First();
+					return new
+					{
+						CustomerId = g.Key,
+						Name = last.Customer!.Name,
+						Phone = last.Customer.Phone,
+						LastBought = last.CreatedAt,
+						DaysAgo = (int)(DateTime.Today - last.CreatedAt.Date).TotalDays,
+						Medicines = g.SelectMany(o => o.Items).Select(i => i.MedicineName).Distinct().ToList()
+					};
+				})
+				.OrderByDescending(r => r.DaysAgo)
+				.ToList();
+
+			return Ok(result);
 		}
 
 		// POST api/Customers
@@ -51,6 +94,7 @@ namespace Pharmacy.Controllers
 			var name = dto.Name.Trim();
 			var phone = string.IsNullOrWhiteSpace(dto.Phone) ? null : dto.Phone.Trim();
 			if (name.Length > 200 || (phone != null && phone.Length > 30)) return BadRequest("Name or phone is too long.");
+			if (dto.CreditLimit.HasValue && dto.CreditLimit.Value < 0) return BadRequest("Credit limit cannot be negative.");
 			if (phone != null && await _context.Customers.AnyAsync(c => c.Phone == phone))
 				return Conflict("A customer with this phone number already exists.");
 
@@ -59,12 +103,13 @@ namespace Pharmacy.Controllers
 				Name = name,
 				Phone = phone,
 				Address = string.IsNullOrWhiteSpace(dto.Address) ? null : dto.Address.Trim(),
-				CreatedAt = DateTime.Now
+				CreatedAt = DateTime.Now,
+				CreditLimit = dto.CreditLimit ?? 0m
 			};
 			_context.Customers.Add(c);
 			await _context.SaveChangesAsync();
 			await _context.AuditAsync(User.Identity?.Name, "Customer added", name);
-			return Ok(new { c.Id, c.Name, c.Phone, c.Address, Balance = 0m });
+			return Ok(new { c.Id, c.Name, c.Phone, c.Address, c.CreditLimit, Balance = 0m });
 		}
 
 		// PUT api/Customers/5
@@ -80,8 +125,13 @@ namespace Pharmacy.Controllers
 			c.Name = dto.Name.Trim();
 			c.Phone = phone;
 			c.Address = string.IsNullOrWhiteSpace(dto.Address) ? null : dto.Address.Trim();
+			if (dto.CreditLimit.HasValue)
+			{
+				if (dto.CreditLimit.Value < 0) return BadRequest("Credit limit cannot be negative.");
+				c.CreditLimit = dto.CreditLimit.Value;
+			}
 			await _context.SaveChangesAsync();
-			return Ok(new { c.Id, c.Name, c.Phone, c.Address });
+			return Ok(new { c.Id, c.Name, c.Phone, c.Address, c.CreditLimit });
 		}
 
 		// GET api/Customers/5 : details + ledger (udhaar) + purchase history

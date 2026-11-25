@@ -18,6 +18,10 @@ namespace Pharmacy.Models
 		public string? Address { get; set; }
 
 		public DateTime CreatedAt { get; set; }
+
+		// most udhaar (credit) this customer may owe at one time; 0 = no limit
+		[Column(TypeName = "decimal(18,2)")]
+		public decimal CreditLimit { get; set; }
 	}
 
 	// Positive amount = customer owes more (credit sale). Negative = customer paid or returned goods.

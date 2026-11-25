@@ -436,3 +436,203 @@ body.lang-ur .nav a span, body.lang-ur .nav .nav-label { font-size: 14px; letter
 .hb-fill { background: linear-gradient(90deg, #2a6bd6, #4c8cf0); height: 100%; border-radius: 999px; }
 .hb-val { font-size: 13px; text-align: right; white-space: nowrap; }
 @media (max-width: 700px) { .hbar { grid-template-columns: 1fr; gap: 4px; } .hb-val { text-align: left; } }
+
+/* ---------- Counter POS: medicines on the left, customer + bill always visible on the right ---------- */
+.pos-grid { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(360px, 1fr); gap: 18px; align-items: start; }
+.pos-right { position: sticky; top: 74px; max-height: calc(100vh - 90px); overflow-y: auto; padding-right: 2px; }
+.pos-right .card { margin-bottom: 12px; }
+.pos-right .card h3 { margin-bottom: 8px; }
+.pos-right .toolbar { gap: 8px; }
+.pos-right .bill-total { font-size: 15px; }
+.pos-right .bill-total strong { font-size: 18px; }
+#c-complete { width: 100%; padding: 12px; font-size: 15px; }
+@media (max-width: 900px) {
+  .pos-grid { grid-template-columns: 1fr; }
+  .pos-right { position: static; max-height: none; overflow: visible; order: -1; }
+}
+
+/* =====================================================================
+   DESIGN REFRESH - one blue medical theme (same colours as the login page) for every screen
+   (colours, cards, tables, buttons, sidebar). Layout code is unchanged.
+   Remove everything from here down to go back to the old look.
+   ===================================================================== */
+:root {
+  --primary: #2a6bd6;
+  --primary-dark: #1d4ea8;
+  --primary-soft: #e4edff;
+  --ink: #14233f;
+  --muted: #62768f;
+  --line: #e1e8f3;
+  --bg: #f1f5fb;
+  --card: #ffffff;
+  --danger: #dc3b4a;
+  --danger-soft: #fdeceb;
+  --warn: #b7791f;
+  --warn-soft: #fff4d9;
+  --ok: #138a55;
+  --ok-soft: #def6e9;
+  --radius: 14px;
+  --shadow: 0 1px 2px rgba(20, 50, 110, .05), 0 8px 24px rgba(20, 50, 110, .08);
+  --ring: 0 0 0 3px rgba(42, 107, 214, .2);
+}
+body {
+  font-family: "Segoe UI Variable", "Segoe UI", Inter, system-ui, -apple-system, Roboto, Arial, sans-serif;
+  background:
+    radial-gradient(900px 420px at 100% -80px, rgba(42, 107, 214, .10), transparent 70%),
+    radial-gradient(700px 380px at 0 100%, rgba(31, 157, 107, .08), transparent 70%),
+    var(--bg);
+  background-attachment: fixed;
+}
+
+/* ---------- Top bar ---------- */
+.topbar {
+  background: rgba(255, 255, 255, .78); backdrop-filter: blur(10px) saturate(1.3);
+  border-bottom: 1px solid var(--line); box-shadow: 0 4px 18px rgba(20, 50, 110, .05); padding: 12px 28px;
+}
+.topbar h2, #page-title { font-size: 20px; font-weight: 700; letter-spacing: -.2px; color: var(--ink); }
+#page-title .title-ico {
+  color: #fff; background: linear-gradient(135deg, #4a8cf0, #2a6bd6); padding: 7px; width: 34px; height: 34px;
+  border-radius: 10px; box-shadow: 0 4px 10px rgba(42, 107, 214, .3);
+}
+#lang-btn { border-color: #cdd9ee; color: var(--primary-dark); box-shadow: 0 2px 6px rgba(20, 50, 110, .08); }
+#lang-btn:hover { background: var(--primary-soft); }
+.view { padding: 24px 28px 48px; animation: viewIn .28s ease-out; }
+@keyframes viewIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+
+/* ---------- Sidebar: deep teal, white icons ---------- */
+.sidebar {
+  background: linear-gradient(185deg, #0c2a66 0%, #123b86 50%, #1b4fa8 100%); border-right: 0;
+}
+.sidebar:hover { box-shadow: 12px 0 36px rgba(8, 30, 84, .35); }
+.brand strong { color: #fff; }
+.brand small { color: #a6c0f2; }
+.back-arrow { color: #c6d9f8; }
+.back-arrow:hover { color: #fff; }
+.nav .nav-label { color: #86a7e6; border-top-color: rgba(255, 255, 255, .10); }
+.nav a { color: #d6e4fc; border-radius: 12px; }
+.nav a:hover { background: rgba(255, 255, 255, .10); color: #fff; box-shadow: none; }
+.nav a.active {
+  background: linear-gradient(135deg, #ffffff, #e9fbf8); color: var(--primary-dark);
+  box-shadow: 0 6px 16px rgba(0, 0, 0, .22);
+}
+.sidebar-foot { background: #0e2f6e; border-top-color: rgba(255, 255, 255, .08); }
+.user-box { background: rgba(255, 255, 255, .08); }
+.avatar { background: linear-gradient(135deg, #7db4ff, #2a6bd6); color: #fff; }
+.user-meta strong { color: #fff; }
+.user-meta small { color: #a6c0f2; }
+.logout-btn { color: #d6e4fc; }
+.logout-btn:hover { background: rgba(220, 59, 74, .25); color: #ffd7d7; }
+.pw-btn:hover { background: rgba(255, 255, 255, .12) !important; color: #fff !important; }
+
+/* ---------- Cards, stats ---------- */
+.card { border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); }
+.card h3 { font-size: 15.5px; font-weight: 700; color: var(--ink); }
+.page-head h3 { font-size: 17px; font-weight: 700; }
+.stat {
+  position: relative; overflow: hidden; border: 1px solid var(--line); border-top: 1px solid var(--line);
+  border-radius: var(--radius); padding: 18px 20px 18px 22px;
+  background: linear-gradient(135deg, #ffffff 0%, #f0f6ff 100%);
+}
+.stat::before {
+  content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 5px;
+  background: linear-gradient(180deg, #7db4ff, #2a6bd6);
+}
+.stat span { text-transform: uppercase; letter-spacing: .05em; font-size: 11.5px; }
+.stat strong { font-size: 30px; font-weight: 800; color: var(--ink); letter-spacing: -.5px; }
+.stat.warn { background: linear-gradient(135deg, #fff, #fff7e4); }
+.stat.warn::before { background: linear-gradient(180deg, #fbbf24, #d97706); }
+.stat.danger { background: linear-gradient(135deg, #fff, #fff0ef); }
+.stat.danger::before { background: linear-gradient(180deg, #fb7185, #dc3b4a); }
+.stat.clickable:hover { box-shadow: 0 12px 28px rgba(42, 107, 214, .22); }
+
+/* ---------- Tables ---------- */
+th {
+  background: #edf3ff; color: #4a6089; font-size: 11.5px; letter-spacing: .06em; border-bottom: 1px solid #d8e3f6;
+}
+th, td { padding: 12px 16px; }
+td { border-bottom-color: #edf1f8; }
+tbody tr { transition: background .12s; }
+tbody tr:hover { background: #f0f6ff; }
+.card.flush { border-radius: var(--radius); }
+.empty { color: var(--muted); }
+.chip { background: #e6eefc; color: #1f3f7a; border-radius: 8px; }
+
+/* ---------- Buttons, inputs ---------- */
+.btn { border-radius: 10px; padding: 9px 16px; transition: background .15s, box-shadow .15s, transform .1s, border-color .15s; }
+.btn:active { transform: translateY(1px); }
+.btn.primary { background: linear-gradient(135deg, #4a8cf0, #2a6bd6); box-shadow: 0 4px 12px rgba(42, 107, 214, .3); }
+.btn.primary:hover { background: linear-gradient(135deg, #2563c9, #1d4ea8); box-shadow: 0 6px 16px rgba(42, 107, 214, .38); }
+.btn.ghost { background: #fff; border-color: #d3dff2; color: #1d3f7a; }
+.btn.ghost:hover { background: #eef4ff; border-color: #9db9ee; }
+.btn.danger { border-color: #f1c2c6; }
+.btn.ok { background: linear-gradient(135deg, #22c07b, #138a55); }
+.btn.small { padding: 5px 11px; border-radius: 8px; }
+.icon-btn:hover { background: #e8f0ff; color: var(--primary-dark); }
+label { color: #34496b; }
+input, select, textarea { border: 1px solid #d3deef; border-radius: 10px; background: #fbfdff; transition: border-color .15s, box-shadow .15s; }
+input:focus, select:focus, textarea:focus { outline: none; border-color: var(--primary); box-shadow: var(--ring); background: #fff; }
+input[type="checkbox"] { accent-color: var(--primary); width: 16px; height: 16px; }
+.auth-card input:focus { outline: none; box-shadow: 0 0 0 3px rgba(42, 107, 214, .22); }
+
+/* ---------- Badges, tabs ---------- */
+.badge { padding: 4px 11px; font-size: 11.5px; letter-spacing: .02em; }
+.badge.ok { background: var(--ok-soft); color: #0f6f44; }
+.badge.warn { background: var(--warn-soft); color: #946012; }
+.badge.danger { background: var(--danger-soft); color: #b3202e; }
+.badge.info { background: var(--primary-soft); color: #1d4ea8; }
+.tab.active { color: var(--primary-dark); border-bottom-color: var(--primary); }
+
+/* ---------- Modal, toast ---------- */
+.modal-backdrop { background: rgba(8, 26, 70, .55); backdrop-filter: blur(3px); }
+.modal { border-radius: 18px; box-shadow: 0 30px 70px rgba(8, 26, 70, .4); animation: viewIn .2s ease-out; }
+.modal-head { border-bottom: 1px solid var(--line); background: linear-gradient(180deg, #f5f9ff, #fff); border-radius: 18px 18px 0 0; }
+.toast { border-radius: 12px; background: #12306b; }
+.rx-box { border-radius: 12px; }
+
+/* ---------- Charts ---------- */
+.bar-col .bar { background: linear-gradient(180deg, #7db4ff, #2a6bd6); border-radius: 8px 8px 0 0; }
+.hb-track { background: #e3ecfb; }
+.hb-fill { background: linear-gradient(90deg, #2a6bd6, #7db4ff); }
+
+/* ---------- Counter POS bill panel ---------- */
+.pos-right .card { border-radius: 16px; }
+.pos-right .bill-total { border-top: 1px dashed #d6e1f3; margin-top: 4px; }
+.pos-right .bill-total:nth-last-of-type(n) { border-top-color: #e3eaf6; }
+#c-complete {
+  background: linear-gradient(135deg, #2bb673, #1f9d6b); font-size: 16px; letter-spacing: .2px; border-radius: 12px;
+  box-shadow: 0 8px 20px rgba(31, 157, 107, .38);
+}
+#c-complete:hover { background: linear-gradient(135deg, #25a566, #198457); }
+
+/* ---------- Scrollbars ---------- */
+* { scrollbar-width: thin; scrollbar-color: #b7c9e8 transparent; }
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb { background: #b7c9e8; border-radius: 10px; border: 2px solid transparent; background-clip: padding-box; }
+::-webkit-scrollbar-thumb:hover { background: #8aa8dc; background-clip: padding-box; border: 2px solid transparent; }
+
+/* printing stays plain */
+@media print {
+  body { background: #fff !important; }
+  .view { animation: none; }
+}
+
+/* small fixes */
+td.num, th.num { white-space: nowrap; }
+.pos-right { padding: 2px 6px 18px 2px; margin-right: -6px; }
+
+/* green swoosh of the logo as an accent line under the top bar */
+.topbar { border-bottom: 0; position: sticky; }
+.topbar::after {
+  content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 3px;
+  background: linear-gradient(90deg, #1d4ea8 0%, #2a6bd6 55%, #1f9d6b 100%); opacity: .9;
+}
+.nav a.active { box-shadow: 0 6px 16px rgba(0, 0, 0, .25), inset 4px 0 0 #1f9d6b; }
+.btn.ok { background: linear-gradient(135deg, #2bb673, #1f9d6b); }
+.stat.good::before { background: linear-gradient(180deg, #4ad394, #1f9d6b); }
+
+/* Counter list: Pack/Piece choice, quantity and Add stay inside the column (stacked, never cut off) */
+.pos-left td.actions { white-space: normal; min-width: 150px; }
+.qty-cell { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
+.qty-cell select { width: 150px; margin: 0; }
+.qty-row { display: flex; gap: 6px; justify-content: flex-end; }
+.qty-row input { width: 70px; margin: 0; }

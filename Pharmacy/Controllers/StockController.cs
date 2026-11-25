@@ -28,11 +28,64 @@ namespace Pharmacy.Controllers
 			var limit = threshold ?? (await _context.GetSettingsAsync()).LowStockThreshold;
 			var stock = await BuildStockAsync();
 			var low = stock
-				.Where(s => s.AvailableQuantity <= limit)
+				.Where(s => s.AvailableQuantity <= limit && !s.MedicineName.EndsWith(" (loose)"))
 				.OrderBy(s => s.AvailableQuantity)
 				.ToList();
 
 			return Ok(low);
+		}
+
+		// GET api/Stock/reorder?days=30&cover=30 : what to buy.
+		// Looks at what was sold in the last "days" days and suggests enough to cover the next "cover" days.
+		[HttpGet("reorder")]
+		public async Task<IActionResult> GetReorder([FromQuery] int days = 30, [FromQuery] int cover = 30)
+		{
+			if (days < 1) days = 30;
+			if (days > 365) days = 365;
+			if (cover < 1) cover = 30;
+			if (cover > 365) cover = 365;
+
+			var threshold = (await _context.GetSettingsAsync()).LowStockThreshold;
+			var since = DateTime.Today.AddDays(-days);
+
+			var soldRows = await _context.OrderItems.AsNoTracking()
+				.Where(i => i.Order.CreatedAt >= since && i.Order.Status != OrderStatus.Cancelled)
+				.GroupBy(i => i.MedicineId)
+				.Select(g => new { MedicineId = g.Key, Qty = g.Sum(x => x.Quantity - x.ReturnedQuantity) })
+				.ToListAsync();
+			var soldMap = soldRows.ToDictionary(x => x.MedicineId, x => x.Qty);
+
+			var activeIds = await _context.medicines.AsNoTracking().Where(m => m.IsActive).Select(m => m.Id).ToListAsync();
+			var activeSet = new HashSet<int>(activeIds);
+
+			var stock = await BuildStockAsync();
+			var result = stock
+				.Where(s => activeSet.Contains(s.MedicineId) && !s.MedicineName.EndsWith(" (loose)"))
+				.Select(s =>
+				{
+					var sold = soldMap.TryGetValue(s.MedicineId, out var soldQty) ? soldQty : 0;
+					var perDay = (decimal)sold / days;
+					var needed = (int)Math.Ceiling(perDay * cover);
+					var suggest = Math.Max(0, needed - s.AvailableQuantity);
+					decimal? daysLeft = perDay > 0 ? Math.Round(s.AvailableQuantity / perDay, 0) : (decimal?)null;
+					return new
+					{
+						s.MedicineId,
+						s.MedicineName,
+						s.AvailableQuantity,
+						SoldQuantity = sold,
+						PerDay = Math.Round(perDay, 2),
+						DaysLeft = daysLeft,
+						SuggestedOrder = suggest,
+						s.NearestExpiry
+					};
+				})
+				.Where(r => r.SuggestedOrder > 0 || r.AvailableQuantity <= threshold)
+				.OrderBy(r => r.AvailableQuantity)
+				.ThenByDescending(r => r.SuggestedOrder)
+				.ToList();
+
+			return Ok(result);
 		}
 
 		// GET api/Stock/{medicineId}/batches : batches in FEFO order (earliest expiry first)

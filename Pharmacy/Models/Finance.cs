@@ -76,5 +76,9 @@ namespace Pharmacy.Models
 
 		[MaxLength(300)]
 		public string? ReceiptFooter { get; set; }
+
+		// how customers can pay the shop from home (JazzCash / Easypaisa / bank account), added to payment reminders
+		[MaxLength(500)]
+		public string? PaymentInfo { get; set; }
 	}
 }

@@ -49,7 +49,7 @@ namespace Pharmacy.Controllers
 				.ToListAsync();
 			var stockMap = stock.ToDictionary(x => x.MedicineId, x => x.Qty);
 
-			var activeIds = await _context.medicines.AsNoTracking().Where(m => m.IsActive).Select(m => m.Id).ToListAsync();
+			var activeIds = await _context.medicines.AsNoTracking().Where(m => m.IsActive && !m.Name.EndsWith(" (loose)")).Select(m => m.Id).ToListAsync();
 			var lowCount = activeIds.Count(id => (stockMap.TryGetValue(id, out var q) ? q : 0) <= lowStock);
 			var outOfStock = activeIds.Count(id => !stockMap.ContainsKey(id));
 

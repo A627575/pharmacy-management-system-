@@ -177,11 +177,37 @@ namespace Pharmacy.Controllers
 					AvailableQuantity = mine.Sum(b => b.QuantityRemaining),
 					NearestExpiry = mine.Count > 0 ? mine.Min(b => b.ExpiryDate) : (DateTime?)null
 				};
-			}).Where(r => r.AvailableQuantity <= limit).OrderBy(r => r.AvailableQuantity).ThenBy(r => r.MedicineName).ToList();
+			}).Where(r => r.AvailableQuantity <= limit && !r.MedicineName.EndsWith(" (loose)")).OrderBy(r => r.AvailableQuantity).ThenBy(r => r.MedicineName).ToList();
 			return Ok(rows);
 		}
 
 		// GET api/Reports/expiry?days=90 : expired batches and batches expiring soon
+		// GET api/Reports/rx-register?from=&to= : every prescription-only medicine sold at the counter
+		// (date, bill, customer, doctor/note, quantity, staff). Kept for inspections and for your own safety.
+		[HttpGet("rx-register")]
+		public async Task<IActionResult> RxRegister([FromQuery] DateTime? from, [FromQuery] DateTime? to)
+		{
+			var (f, t) = Range(from, to);
+			var rows = await _context.OrderItems.AsNoTracking()
+				.Where(i => i.Medicine.RequiresPrescription && i.Order.IsWalkIn
+					&& i.Order.Status != OrderStatus.Cancelled
+					&& i.Order.CreatedAt >= f && i.Order.CreatedAt < t)
+				.OrderByDescending(i => i.Order.CreatedAt)
+				.Select(i => new
+				{
+					At = i.Order.CreatedAt,
+					BillNo = i.Order.OrderNo,
+					Customer = i.Order.CustomerName,
+					Phone = i.Order.Phone,
+					Medicine = i.MedicineName,
+					Quantity = i.Quantity - i.ReturnedQuantity,
+					Note = i.Order.PrescriptionNote,
+					Staff = i.Order.User.UserName
+				})
+				.ToListAsync();
+			return Ok(rows);
+		}
+
 		[HttpGet("expiry")]
 		public async Task<IActionResult> Expiry([FromQuery] int? days)
 		{

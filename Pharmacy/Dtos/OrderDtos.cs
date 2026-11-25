@@ -22,6 +22,8 @@ namespace Pharmacy.Dtos
 		public string? Phone { get; set; }
 		public string? PaymentMethod { get; set; }
 		public bool PrescriptionChecked { get; set; }
+		// doctor named on the prescription (optional)
+		public string? DoctorName { get; set; }
 		public int? CustomerId { get; set; }
 		public decimal DiscountAmount { get; set; }
 		public decimal? TaxPercent { get; set; }
@@ -63,6 +65,8 @@ namespace Pharmacy.Dtos
 		public bool RequiresPrescription { get; set; }
 		public int AvailableQuantity { get; set; }
 		public bool InStock { get; set; }
+		// expiry of the batch that will be sold first (null when nothing sellable)
+		public DateTime? NearestExpiry { get; set; }
 	}
 
 	public class OrderSummaryDto
@@ -76,6 +80,8 @@ namespace Pharmacy.Dtos
 		public string PrescriptionStatus { get; set; } = string.Empty;
 		public decimal TotalAmount { get; set; }
 		public decimal AmountPaid { get; set; }
+		// part of this bill that is still unpaid after the customer's later payments (counter credit bills)
+		public decimal DueNow { get; set; }
 		public string PaymentMethod { get; set; } = string.Empty;
 		public int ItemCount { get; set; }
 	}
@@ -108,6 +114,9 @@ namespace Pharmacy.Dtos
 		public decimal TaxPercent { get; set; }
 		public decimal TaxAmount { get; set; }
 		public decimal DueAmount { get; set; }
+		// what the customer handed over, and the change given back (0 for old bills)
+		public decimal AmountReceived { get; set; }
+		public decimal ChangeGiven { get; set; }
 		public int? CustomerId { get; set; }
 		public bool HasReturns { get; set; }
 		public List<PaymentDto> Payments { get; set; } = new();
