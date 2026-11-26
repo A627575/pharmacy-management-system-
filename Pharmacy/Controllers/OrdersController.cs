@@ -12,11 +12,13 @@ namespace Pharmacy.Controllers
 
 		private readonly PharmacyDbContext _context;
 		private readonly IWebHostEnvironment _env;
+		private readonly IConfiguration _cfg;
 
-		public OrdersController(PharmacyDbContext context, IWebHostEnvironment env)
+		public OrdersController(PharmacyDbContext context, IWebHostEnvironment env, IConfiguration cfg)
 		{
 			_context = context;
 			_env = env;
+			_cfg = cfg;
 		}
 
 		private string CurrentUserId => User.FindFirstValue(ClaimTypes.NameIdentifier) ?? string.Empty;
@@ -217,6 +219,18 @@ namespace Pharmacy.Controllers
 			{
 				await tx.RollbackAsync();
 				return BadRequest("Discount must be between 0 and the bill subtotal.");
+			}
+
+			// a cashier may give only a small discount; a bigger one needs the pharmacist or admin
+			// (change the limit in appsettings.json -> "Discount": { "CashierMaxPercent": 5 })
+			if (discount > 0 && !IsManager)
+			{
+				var maxPercent = decimal.TryParse(_cfg["Discount:CashierMaxPercent"], System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var mp) ? mp : 5m;
+				if (discount > Math.Round(subtotal * maxPercent / 100m, 2))
+				{
+					await tx.RollbackAsync();
+					return BadRequest("Discount is more than " + maxPercent + "% of the bill. Only the pharmacist or admin can give a bigger discount.");
+				}
 			}
 			var tax = Math.Round((subtotal - discount) * taxPercent / 100m, 2);
 			var total = subtotal - discount + tax;

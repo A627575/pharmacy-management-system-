@@ -19,7 +19,7 @@ namespace Pharmacy.Controllers
 			var to = from.AddDays(1);
 
 			var orders = await _context.Orders.AsNoTracking().Include(o => o.Payments)
-				.Where(o => o.IsWalkIn && o.Status == OrderStatus.Delivered && o.CreatedAt >= from && o.CreatedAt < to)
+				.Where(o => o.Status == OrderStatus.Delivered && o.CreatedAt >= from && o.CreatedAt < to)
 				.ToListAsync();
 
 			decimal cash = 0, card = 0, bank = 0, credit = 0;
@@ -76,7 +76,7 @@ namespace Pharmacy.Controllers
 
 			// the same day split by the staff member who made the bills (so each cashier's drawer can be checked)
 			var dayOrders = await _context.Orders.AsNoTracking().Include(o => o.Payments).Include(o => o.User)
-				.Where(o => o.IsWalkIn && o.Status == OrderStatus.Delivered && o.CreatedAt >= d && o.CreatedAt < d.AddDays(1))
+				.Where(o => o.Status == OrderStatus.Delivered && o.CreatedAt >= d && o.CreatedAt < d.AddDays(1))
 				.ToListAsync();
 			var byCashier = dayOrders
 				.GroupBy(o => o.User != null && !string.IsNullOrEmpty(o.User.UserName) ? o.User.UserName! : "staff")

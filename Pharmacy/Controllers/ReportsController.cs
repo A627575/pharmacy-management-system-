@@ -25,7 +25,7 @@ namespace Pharmacy.Controllers
 		{
 			var (f, t) = Range(from, to);
 			var orders = await _context.Orders.AsNoTracking()
-				.Where(o => o.IsWalkIn && o.Status == OrderStatus.Delivered && o.CreatedAt >= f && o.CreatedAt < t)
+				.Where(o => o.Status == OrderStatus.Delivered && o.CreatedAt >= f && o.CreatedAt < t)
 				.Select(o => new { o.CreatedAt, o.Subtotal, o.DiscountAmount, o.TaxAmount, o.TotalAmount, o.AmountPaid })
 				.ToListAsync();
 			var returns = await _context.SaleReturns.AsNoTracking()
@@ -78,7 +78,7 @@ namespace Pharmacy.Controllers
 			var (f, t) = Range(from, to);
 
 			var orders = await _context.Orders.AsNoTracking()
-				.Where(o => o.IsWalkIn && o.Status == OrderStatus.Delivered && o.CreatedAt >= f && o.CreatedAt < t)
+				.Where(o => o.Status == OrderStatus.Delivered && o.CreatedAt >= f && o.CreatedAt < t)
 				.Select(o => new { o.TotalAmount, o.TaxAmount })
 				.ToListAsync();
 			var sales = orders.Sum(o => o.TotalAmount);
@@ -89,7 +89,7 @@ namespace Pharmacy.Controllers
 
 			// cost of what was really sold (returned units that went back to the shelf are not counted)
 			var allocs = await _context.OrderItemBatches.AsNoTracking()
-				.Where(a => a.OrderItem.Order.IsWalkIn && a.OrderItem.Order.Status == OrderStatus.Delivered
+				.Where(a => a.OrderItem.Order.Status == OrderStatus.Delivered
 					&& a.OrderItem.Order.CreatedAt >= f && a.OrderItem.Order.CreatedAt < t)
 				.Select(a => new { a.Quantity, a.ReturnedQuantity, Cost = a.Batch.CostPrice })
 				.ToListAsync();
@@ -121,7 +121,7 @@ namespace Pharmacy.Controllers
 		{
 			var (f, t) = Range(from, to);
 			var items = await _context.OrderItems.AsNoTracking()
-				.Where(i => i.Order.IsWalkIn && i.Order.Status == OrderStatus.Delivered && i.Order.CreatedAt >= f && i.Order.CreatedAt < t)
+				.Where(i => i.Order.Status == OrderStatus.Delivered && i.Order.CreatedAt >= f && i.Order.CreatedAt < t)
 				.Select(i => new { i.MedicineName, i.Quantity, i.ReturnedQuantity, i.UnitPrice })
 				.ToListAsync();
 			var rows = items.GroupBy(i => i.MedicineName)
@@ -133,6 +133,100 @@ namespace Pharmacy.Controllers
 				})
 				.OrderByDescending(r => r.Quantity).Take(20).ToList();
 			return Ok(rows);
+		}
+
+		// GET api/Reports/profit-by-medicine?from=&to=&by=medicine|company
+		// profit of each medicine (or each company) = what was really sold minus what it cost us
+		[HttpGet("profit-by-medicine")]
+		public async Task<IActionResult> ProfitByMedicine([FromQuery] DateTime? from, [FromQuery] DateTime? to, [FromQuery] string by = "medicine")
+		{
+			var (f, t) = Range(from, to);
+
+			var items = await _context.OrderItems.AsNoTracking()
+				.Where(i => i.Order.Status == OrderStatus.Delivered && i.Order.CreatedAt >= f && i.Order.CreatedAt < t)
+				.Select(i => new
+				{
+					i.Id,
+					i.MedicineName,
+					Company = i.Medicine.Manufacturer != null ? i.Medicine.Manufacturer.Name : "No company",
+					i.Quantity,
+					i.ReturnedQuantity,
+					i.UnitPrice
+				})
+				.ToListAsync();
+
+			// cost per sale line, from the batches the units were taken from
+			var costs = await _context.OrderItemBatches.AsNoTracking()
+				.Where(a => a.OrderItem.Order.Status == OrderStatus.Delivered
+					&& a.OrderItem.Order.CreatedAt >= f && a.OrderItem.Order.CreatedAt < t)
+				.Select(a => new { a.OrderItemId, a.Quantity, a.ReturnedQuantity, Cost = a.Batch.CostPrice })
+				.ToListAsync();
+			var costByItem = costs.GroupBy(c => c.OrderItemId)
+				.ToDictionary(g => g.Key, g => g.Sum(c => (c.Quantity - c.ReturnedQuantity) * c.Cost));
+
+			var byCompany = string.Equals(by, "company", StringComparison.OrdinalIgnoreCase);
+			var rows = items
+				.GroupBy(i => byCompany ? i.Company : i.MedicineName)
+				.Select(g =>
+				{
+					var qty = g.Sum(i => i.Quantity - i.ReturnedQuantity);
+					var revenue = g.Sum(i => (i.Quantity - i.ReturnedQuantity) * i.UnitPrice);
+					var cost = g.Sum(i => costByItem.TryGetValue(i.Id, out var c) ? c : 0m);
+					return new
+					{
+						Name = g.Key,
+						Quantity = qty,
+						Revenue = revenue,
+						Cost = cost,
+						Profit = revenue - cost,
+						MarginPercent = revenue > 0 ? Math.Round((revenue - cost) / revenue * 100m, 1) : 0m
+					};
+				})
+				.Where(r => r.Quantity > 0)
+				.OrderByDescending(r => r.Profit)
+				.ToList();
+			return Ok(rows);
+		}
+
+		// GET api/Reports/slow-stock?days=60
+		// medicines that are on the shelf but have not sold for N days (money lying idle)
+		[HttpGet("slow-stock")]
+		public async Task<IActionResult> SlowStock([FromQuery] int days = 60)
+		{
+			if (days < 7) days = 7;
+			if (days > 730) days = 730;
+			var since = DateTime.Today.AddDays(-days);
+
+			var inStock = await _context.Batches.AsNoTracking().Include(b => b.Medicine)
+				.Where(b => b.QuantityRemaining > 0)
+				.ToListAsync();
+
+			var soldIds = await _context.OrderItems.AsNoTracking()
+				.Where(i => i.Order.Status == OrderStatus.Delivered && i.Order.CreatedAt >= since)
+				.Select(i => i.MedicineId).Distinct().ToListAsync();
+			var sold = new HashSet<int>(soldIds);
+
+			var lastSale = await _context.OrderItems.AsNoTracking()
+				.Where(i => i.Order.Status == OrderStatus.Delivered)
+				.GroupBy(i => i.MedicineId)
+				.Select(g => new { MedicineId = g.Key, At = g.Max(i => i.Order.CreatedAt) })
+				.ToListAsync();
+			var lastSaleById = lastSale.ToDictionary(x => x.MedicineId, x => x.At);
+
+			var rows = inStock
+				.Where(b => !sold.Contains(b.MedicineId))
+				.GroupBy(b => new { b.MedicineId, b.Medicine.Name })
+				.Select(g => new
+				{
+					Medicine = g.Key.Name,
+					Quantity = g.Sum(b => b.QuantityRemaining),
+					CostValue = g.Sum(b => b.QuantityRemaining * b.CostPrice),
+					NearestExpiry = g.Min(b => b.ExpiryDate),
+					LastSold = lastSaleById.TryGetValue(g.Key.MedicineId, out var at) ? (DateTime?)at : null
+				})
+				.OrderByDescending(r => r.CostValue)
+				.ToList();
+			return Ok(new { Days = days, Rows = rows, TotalCost = rows.Sum(r => r.CostValue) });
 		}
 
 		// GET api/Reports/stock-value
@@ -189,7 +283,7 @@ namespace Pharmacy.Controllers
 		{
 			var (f, t) = Range(from, to);
 			var rows = await _context.OrderItems.AsNoTracking()
-				.Where(i => i.Medicine.RequiresPrescription && i.Order.IsWalkIn
+				.Where(i => i.Medicine.RequiresPrescription
 					&& i.Order.Status != OrderStatus.Cancelled
 					&& i.Order.CreatedAt >= f && i.Order.CreatedAt < t)
 				.OrderByDescending(i => i.Order.CreatedAt)

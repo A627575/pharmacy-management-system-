@@ -5,7 +5,7 @@
   --ink: #17252e;
   --muted: #6b7c86;
   --line: #e1e8ec;
-  --bg: #f3f6f8;
+  --bg: #f3f6f8;                 
   --card: #ffffff;
   --sidebar: #0c2530;
   --danger: #c0392b;
@@ -636,3 +636,6 @@ td.num, th.num { white-space: nowrap; }
 .qty-cell select { width: 150px; margin: 0; }
 .qty-row { display: flex; gap: 6px; justify-content: flex-end; }
 .qty-row input { width: 70px; margin: 0; }
+.qty-lbl { display: flex; flex-direction: column; gap: 2px; font-size: 10.5px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); text-align: left; }
+.qty-lbl input { width: 64px; margin: 0; }
+.qty-row { align-items: flex-end; }

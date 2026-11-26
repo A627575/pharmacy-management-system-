@@ -82,6 +82,9 @@
   function extractMessage(status, data) {
     if (typeof data === 'string') {
       const t = data.trim();
+      // raw database / server errors are never shown to the user
+      if (/REFERENCE constraint|FOREIGN KEY/i.test(t)) return 'This record is already used in other records (for example in bills or orders), so it cannot be deleted. Please make it inactive or block it instead.';
+      if (/DbUpdateException|SqlException|SqlClient|EntityFrameworkCore|Microsoft\.|System\./i.test(t)) return 'Something went wrong while saving. Please try again.';
       if (t && !t.startsWith('<')) return t.length > 300 ? t.slice(0, 300) + '...' : t;
     } else if (data && typeof data === 'object') {
       if (data.errors && typeof data.errors === 'object') {
@@ -264,12 +267,13 @@
     paintLoading();
     const canInv = hasAny(INV);
     const canFin = hasAny(FINANCE);
-    const [d, expiring, low, profit, top] = await Promise.all([
+    const [d, expiring, low, profit, top, waitingOnline] = await Promise.all([
       api('/Dashboard'),
       canInv ? safeList('/Stock/expiring?days=' + settings.expiryAlertDays) : canFin ? safeList('/Reports/expiry') : Promise.resolve(null),
       canInv ? safeList('/Stock/low') : canFin ? safeList('/Reports/low-stock') : Promise.resolve(null),
       canFin ? api('/Reports/profit').catch(() => null) : Promise.resolve(null),
       canFin ? safeList('/Reports/top-medicines') : Promise.resolve(null),
+      allowed('onlineorders') && !COUNTER_ONLY ? safeList('/Orders?status=Placed') : Promise.resolve(null),
     ]);
     if (!live()) return;
 
@@ -289,6 +293,7 @@
       '<div class="stats">' +
         stat("Today's sales", money(d.todaySales), '', 'orders') +
         stat('Total bills today', d.todayBills, '', 'orders') +
+        (waitingOnline ? stat('Online orders waiting', waitingOnline.filter((o) => !o.isWalkIn).length, waitingOnline.some((o) => !o.isWalkIn) ? 'warn' : '', 'onlineorders') : '') +
         stat('Low stock items', d.lowStockItems, d.lowStockItems ? 'warn' : '', stockPage) +
         stat('Near expiry batches', d.nearExpiryBatches, d.nearExpiryBatches ? 'warn' : '', stockPage) +
         stat('Out of stock', d.outOfStockItems, d.outOfStockItems ? 'warn' : '', stockPage) +
@@ -379,7 +384,7 @@
           '<button class="btn ghost small" data-act="label" data-id="' + m.id + '">Label</button>' +
           '<button class="btn ghost small" data-act="edit" data-id="' + m.id + '">Edit</button>' +
           '<button class="btn danger small" data-act="delete" data-id="' + m.id + '">Delete</button>' },
-      ], rows, needle ? 'No medicine matches your search.' : 'The catalog is empty. Add a medicine or import the sample catalog.');
+      ], rows, needle ? 'No medicine matches your search.' : 'The catalog is empty. Add a medicine, or use "Import from Excel" to load a full list.');
     }
 
     const IMPORT_TEMPLATE =
@@ -486,7 +491,6 @@
           '<input id="med-search" type="search" placeholder="Search name, generic, company or barcode" value="' + esc(q) + '">' +
           '<select id="med-status" style="min-width:120px"><option value="all">All</option><option value="active">Active</option><option value="inactive">Inactive</option></select>' +
           '<button class="btn ghost" data-act="import">Import from Excel</button>' +
-          '<button class="btn ghost" data-act="seed">Sample catalog</button>' +
           '<button class="btn primary" data-act="add">+ Add medicine</button>') +
         '<div class="card flush" id="med-table"></div>';
       $('#med-status').value = statusFilter;
@@ -587,11 +591,7 @@
       else if (btn.dataset.act === 'import') openImport();
       else if (btn.dataset.act === 'label' && m) openLabels(m);
       else if (btn.dataset.act === 'batches' && m) showBatches(m);
-      else if (btn.dataset.act === 'seed') {
-        if (!(await confirmBox('Add about 25 common medicines (with companies and categories) to the catalog? Medicines that already exist are skipped.', 'Import'))) return;
-        const r = await attempt(() => api('/Catalog/seed-sample', { method: 'POST' }));
-        if (r) { toast(r.added + ' added, ' + r.skipped + ' already existed.', 'ok'); await load(); }
-      } else if (btn.dataset.act === 'delete' && m) {
+      else if (btn.dataset.act === 'delete' && m) {
         if (!(await confirmBox('Delete "' + m.name + '"? If it has stock or sales history, mark it Inactive instead.'))) return;
         const ok = await attempt(async () => { await api('/Medicines/' + m.id, { method: 'DELETE' }); return true; },
           'Could not delete. The medicine has stock or sales history; set it to Inactive instead.');
@@ -910,6 +910,8 @@
     let tab = 'all';
     let threshold = settings.lowStockThreshold;
     let days = settings.expiryAlertDays;
+    let q = '';
+    let cols = null, rows = [], emptyMsg = '';
 
     const tabs = [
       ['all', 'All stock'], ['low', 'Low stock'], ['expiring', 'Expiring soon'], ['expired', 'Expired'],
@@ -917,7 +919,7 @@
 
     function shell() {
       view().innerHTML =
-        pageHead('Stock') +
+        pageHead('Stock', '<input id="stock-search" type="search" style="min-width:260px" placeholder="Search medicine or batch" value="' + esc(q) + '">') +
         '<div class="tabs">' + tabs.map(([k, label]) =>
           '<button class="tab ' + (k === tab ? 'active' : '') + '" data-tab="' + k + '">' + label + '</button>').join('') + '</div>' +
         '<div class="toolbar" id="stock-controls"></div>' +
@@ -951,16 +953,23 @@
       { h: 'Sale price', cls: 'num', cell: (b) => money(b.salePrice) },
     ];
 
+    function draw() {
+      const box = $('#stock-body');
+      if (!box || !cols) return;
+      const t = q.trim().toLowerCase();
+      const list = t ? rows.filter((r) => ((r.medicineName || '') + ' ' + (r.batchNo || '')).toLowerCase().includes(t)) : rows;
+      box.innerHTML = table(cols, list, t ? 'No medicine matches "' + esc(q.trim()) + '".' : emptyMsg);
+    }
+
     async function load() {
       const body = $('#stock-body');
       body.innerHTML = '<div class="loading">Loading...</div>';
       try {
-        let html;
-        if (tab === 'all') html = table(stockCols, await apiList('/Stock'), 'No medicines yet.');
-        else if (tab === 'low') html = table(stockCols, await apiList('/Stock/low?threshold=' + encodeURIComponent(threshold)), 'No medicines are below this level.');
-        else if (tab === 'expiring') html = table(batchCols, await apiList('/Stock/expiring?days=' + encodeURIComponent(days)), 'No batches expire in this period.');
-        else html = table(batchCols, await apiList('/Stock/expired'), 'No expired batches. Good!');
-        if (live() && $('#stock-body')) $('#stock-body').innerHTML = html;
+        if (tab === 'all') { cols = stockCols; rows = await apiList('/Stock'); emptyMsg = 'No medicines yet.'; }
+        else if (tab === 'low') { cols = stockCols; rows = await apiList('/Stock/low?threshold=' + encodeURIComponent(threshold)); emptyMsg = 'No medicines are below this level.'; }
+        else if (tab === 'expiring') { cols = batchCols; rows = await apiList('/Stock/expiring?days=' + encodeURIComponent(days)); emptyMsg = 'No batches expire in this period.'; }
+        else { cols = batchCols; rows = await apiList('/Stock/expired'); emptyMsg = 'No expired batches. Good!'; }
+        if (live()) draw();
       } catch (e) {
         if (live() && $('#stock-body')) $('#stock-body').innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
       }
@@ -978,6 +987,9 @@
           body: table(batchCols.slice(1), batches, 'No batches with remaining quantity.'),
         });
       }
+    };
+    view().oninput = (e) => {
+      if (e.target.id === 'stock-search') { q = e.target.value; draw(); }
     };
     view().onchange = async (e) => {
       if (e.target.id === 'ctl-threshold') { threshold = Math.max(0, Number(e.target.value) || 0); await load(); }
@@ -1540,11 +1552,16 @@
 
     const isLoose = (m) => /\(loose\)$/i.test(m.name);
 
-    // Tablets/capsules/sachets come in a pack (strip) but can also be sold by the piece.
-    // How many pieces are in one pack, or 0 when this medicine is not sold by the piece.
+    // Anything that is packed as a count of separate pieces can also be sold by the piece:
+    // tablets, capsules, sachets, suppositories, ampoules, vials, syringes, pieces (bandages, diapers, wipes ...), test strips.
+    // Liquids and creams (ml, g), inhaler doses and single items (1 pc, 1 vial) are sold only as a whole pack.
+    // Returns how many pieces are in one pack, or 0 when this medicine is not sold by the piece.
+    const PIECE_WORD = /^(tablet|tab|capsule|cap|sachet|suppositor|pessar|ampoule|amp|vial|syringe|lozenge|patch|pad|pc|pcs|piece|pieces|strip|bandage|glove|mask|wipe|diaper|unit)/i;
     function packUnits(m) {
-      if (isLoose(m) || !/tablet|capsule|sachet|suppositor/i.test(m.dosageForm || '')) return 0;
-      const n = parseInt((String(m.packSize || '').match(/\d+/) || ['0'])[0], 10);
+      if (isLoose(m)) return 0;
+      const hit = String(m.packSize || '').match(/(\d+)\s*([A-Za-z]+)/);
+      if (!hit || !PIECE_WORD.test(hit[2])) return 0;
+      const n = parseInt(hit[1], 10);
       return n > 1 ? n : 0;
     }
     const pieceCost = (m) => Math.round(m.price / packUnits(m) * 100) / 100;
@@ -1574,28 +1591,45 @@
 
     function drawList() {
       const needle = q.trim().toLowerCase();
-      const rows = items.filter((m) => !needle || m.name.toLowerCase().includes(needle) ||
+      // "<name> (loose)" items are only the shelf of single pieces; they are used behind the scenes and not shown as separate medicines
+      const names = new Set(items.map((x) => x.name.toLowerCase()));
+      const rows = items.filter((m) => !(isLoose(m) && names.has(m.name.replace(/\s*\(loose\)$/i, '').toLowerCase()))).filter((m) => !needle || m.name.toLowerCase().includes(needle) ||
         String(m.category).toLowerCase().includes(needle) ||
         String(m.genericName || '').toLowerCase().includes(needle) ||
         String(m.manufacturer || '').toLowerCase().includes(needle) ||
         String(m.barcode || '') === q.trim());
+      const shown = rows.slice(0, 120);
       $('#c-list').innerHTML = table([
         { h: 'Medicine', cell: (m) => '<strong>' + esc(m.name) + '</strong>' +
           (m.requiresPrescription ? ' ' + badge('Prescription needed', 'info') : '') +
           '<div class="muted">' + esc([m.genericName, m.manufacturer, m.packSize].filter(Boolean).join(' · ')) + '</div>' +
           (nearExpiry(m) ? '<div>' + badge('Expires ' + fmtDate(m.nearestExpiry) + ' - sell first', 'warn') + '</div>' : '') },
-        { h: 'Price', cls: 'num', cell: (m) => money(m.price) },
-        { h: 'In stock', cls: 'num', cell: (m) => m.inStock
-          ? (m.availableQuantity <= settings.lowStockThreshold ? badge(m.availableQuantity, 'warn') : m.availableQuantity)
-          : badge('Out of stock', 'danger') },
-        { h: 'Quantity', cls: 'actions', cell: (m) => m.inStock
-          ? '<div class="qty-cell">' + (packUnits(m)
-              ? '<select data-unit="' + m.id + '"><option value="pack">Pack - ' + money(m.price) + '</option><option value="piece">Piece - ' + money(pieceCost(m)) + '</option></select>'
-              : '') +
-            '<span class="qty-row"><input type="number" min="1" ' + (packUnits(m) ? '' : 'max="' + m.availableQuantity + '" ') + 'value="1" data-qty="' + m.id + '">' +
-            '<button class="btn primary small" data-add="' + m.id + '">Add</button></span></div>'
-          : (m.genericName ? '<button class="btn ghost small" data-sub="' + m.id + '">Substitutes</button>' : '<button class="btn ghost small" disabled>Unavailable</button>') },
-      ], rows, needle ? 'No medicine matches your search.' : 'No medicines yet.');
+        { h: 'Price', cls: 'num', cell: (m) => money(m.price) +
+          (packUnits(m) ? '<div class="muted">' + money(pieceCost(m)) + ' per piece</div>' : '') },
+        { h: 'In stock', cls: 'num', cell: (m) => {
+          const lo = packUnits(m) ? items.find((x) => x.name.toLowerCase() === (m.name + ' (loose)').toLowerCase()) : null;
+          const loosePcs = lo ? lo.availableQuantity : 0;
+          if (!m.inStock && !loosePcs) return badge('Out of stock', 'danger');
+          return (m.availableQuantity <= settings.lowStockThreshold ? badge(m.availableQuantity, 'warn') : m.availableQuantity) +
+            (loosePcs ? '<div class="muted">+ ' + loosePcs + ' loose pieces</div>' : '');
+        } },
+        { h: 'Quantity', cls: 'actions', cell: (m) => {
+          const per = packUnits(m);
+          const lo = per ? items.find((x) => x.name.toLowerCase() === (m.name + ' (loose)').toLowerCase()) : null;
+          const canSell = m.inStock || (lo && lo.inStock);
+          if (!canSell) return m.genericName ? '<button class="btn ghost small" data-sub="' + m.id + '">Substitutes</button>' : '<button class="btn ghost small" disabled>Unavailable</button>';
+          if (!per) {
+            return '<div class="qty-cell"><span class="qty-row"><input type="number" min="1" max="' + m.availableQuantity + '" value="1" data-qty="' + m.id + '">' +
+              '<button class="btn primary small" data-add="' + m.id + '">Add</button></span></div>';
+          }
+          // medicines sold by the pack and by the piece: type how many packs and/or how many pieces
+          return '<div class="qty-cell"><span class="qty-row">' +
+            '<label class="qty-lbl">Pack<input type="number" min="0" value="1" data-qty="' + m.id + '"></label>' +
+            '<label class="qty-lbl">Piece<input type="number" min="0" placeholder="0" data-piece="' + m.id + '"></label>' +
+            '<button class="btn primary small" data-add="' + m.id + '">Add</button></span></div>';
+        } },
+      ], shown, needle ? 'No medicine matches your search.' : 'No medicines yet.') +
+        (rows.length > shown.length ? '<div class="muted" style="padding:10px 18px">Showing the first ' + shown.length + ' of ' + rows.length + ' items. Type a name, company or barcode to find the rest.</div>' : '');
     }
 
     function figures() {
@@ -1814,12 +1848,19 @@
       const add = e.target.closest('[data-add]');
       if (add) {
         const m = byId(add.dataset.add);
-        const input = add.closest('tr').querySelector('[data-qty]');
-        const qty = parseInt(input.value, 10);
-        if (!m || !Number.isInteger(qty) || qty < 1) { toast('Enter a valid quantity.', 'error'); return; }
-        const unit = add.closest('tr').querySelector('[data-unit]');
-        const ok = unit && unit.value === 'piece' ? await addPieces(m, qty) : addToSale(m, qty);
-        if (ok) { const again = add.closest('tr') ? add.closest('tr').querySelector('[data-qty]') : null; if (again) again.value = 1; }
+        const row = add.closest('tr');
+        const input = row.querySelector('[data-qty]');
+        const pieceInput = row.querySelector('[data-piece]');
+        let packs = parseInt(input.value, 10) || 0;
+        let pieces = pieceInput ? (parseInt(pieceInput.value, 10) || 0) : 0;
+        if (!m || packs < 0 || pieces < 0 || (packs === 0 && pieces === 0)) { toast('Enter how many packs or pieces to sell.', 'error'); return; }
+        // 12 pieces of a 10-piece pack = 1 pack + 2 pieces
+        const per = packUnits(m);
+        if (per && pieces >= per) { packs += Math.floor(pieces / per); pieces = pieces % per; }
+        let ok = true;
+        if (packs > 0) ok = addToSale(m, packs);
+        if (ok && pieces > 0) ok = await addPieces(m, pieces);
+        if (ok && row.isConnected) { row.querySelector('[data-qty]').value = 1; const pc = row.querySelector('[data-piece]'); if (pc) pc.value = ''; }
         return;
       }
       const rm = e.target.closest('[data-crm]');
@@ -1890,19 +1931,23 @@
   }
 
   // ------------------------------------------------------------------ views: orders (admin)
-  async function viewOrders(live) {
-    let tab = '';
-    const tabs = [['', 'All'], ['Placed', 'Placed'], ['Confirmed', 'Confirmed'], ['Delivered', 'Delivered'], ['Cancelled', 'Cancelled']];
+  async function viewOrders(live, online) {
+    // online = true: orders placed on the website (to confirm and hand over); false: bills made at the counter
+    let tab = online ? 'Placed' : '';
+    const tabs = online
+      ? [['Placed', 'Waiting'], ['Confirmed', 'Confirmed'], ['Delivered', 'Delivered'], ['Cancelled', 'Cancelled'], ['', 'All']]
+      : [['', 'All'], ['Delivered', 'Sold'], ['Cancelled', 'Voided']];
 
     view().innerHTML =
-      pageHead('Customer orders') +
+      pageHead(online ? 'Online orders' : 'Sales history') +
+      (online ? '<p class="muted" style="margin:0 0 12px">Orders placed by customers on the website. Open an order to review the prescription (if the medicine needs one), confirm it, and mark it delivered. The stock is set aside as soon as the customer places the order, and it is given back if the order is cancelled. Delivered orders are counted in your sales and reports.</p>' : '') +
       '<div class="tabs">' + tabs.map(([k, label]) =>
         '<button class="tab ' + (k === tab ? 'active' : '') + '" data-tab="' + k + '">' + label + '</button>').join('') + '</div>' +
       '<div class="card flush" id="orders-body"></div>';
 
     async function load() {
       $('#orders-body').innerHTML = '<div class="loading">Loading...</div>';
-      const rows = await apiList('/Orders' + (tab ? '?status=' + tab : ''));
+      const rows = (await apiList('/Orders' + (tab ? '?status=' + tab : ''))).filter((o) => (online ? !o.isWalkIn : o.isWalkIn));
       if (!live() || !$('#orders-body')) return;
       $('#orders-body').innerHTML = table([
         { h: 'Order', cell: (o) => '<strong>' + esc(o.orderNo) + '</strong>' },
@@ -1919,7 +1964,7 @@
           return '<button class="btn ' + (review ? 'primary' : 'ghost') + ' small" data-bill="' + o.id + '">' +
             (review ? 'Review prescription' : 'Open') + '</button>';
         } },
-      ], rows, 'No orders here.');
+      ], rows, online ? 'No online orders here.' : 'No bills here.');
     }
 
     view().onclick = async (e) => {
@@ -1945,24 +1990,39 @@
       list = await apiList('/Patient');
       if (!live()) return;
       view().innerHTML =
-        pageHead('Patients') +
+        pageHead('Online customers') +
+        '<p class="muted" style="margin:0 0 12px">People who created an account on the online shop. This is not your counter customer list (see Customer Udhaar for that). ' +
+        'Block an account to stop it from logging in. An account that has orders cannot be deleted.</p>' +
         '<div class="card flush">' + table([
           { h: 'Username', cell: (p) => '<strong>' + esc(p.userName) + '</strong>' },
           { h: 'Name', cell: (p) => esc([p.firstName, p.lastName].filter(Boolean).join(' ')) },
           { h: 'Email', cell: (p) => esc(p.email) },
           { h: 'Phone', cell: (p) => esc(p.phone || '-') },
           { h: 'Address', cell: (p) => esc(p.address || '-') },
-          { h: '', cls: 'actions', cell: (p) => '<button class="btn danger small" data-act="delete" data-user="' + esc(p.userName) + '">Delete</button>' },
-        ], list, 'No patients registered yet.') + '</div>';
+          { h: 'Orders', cls: 'num', cell: (p) => p.orders },
+          { h: 'Status', cell: (p) => (p.isBlocked ? badge('Blocked', 'danger') : badge('Active', 'ok')) },
+          { h: '', cls: 'actions', cell: (p) => {
+            const u = esc(p.userName);
+            return '<button class="btn ghost small" data-act="' + (p.isBlocked ? 'unblock' : 'block') + '" data-user="' + u + '">' + (p.isBlocked ? 'Unblock' : 'Block') + '</button> ' +
+              (p.orders === 0 ? '<button class="btn danger small" data-act="delete" data-user="' + u + '">Delete</button>' : '');
+          } },
+        ], list, 'No customers have registered on the online shop yet.') + '</div>';
     }
 
     view().onclick = async (e) => {
-      const b = e.target.closest('[data-act="delete"]');
+      const b = e.target.closest('[data-act]');
       if (!b) return;
       const user = b.dataset.user;
-      if (!(await confirmBox('Delete patient "' + user + '"?'))) return;
-      const ok = await attempt(async () => { await api('/Patient/' + encodeURIComponent(user), { method: 'DELETE' }); return true; });
-      if (ok) { toast('Patient deleted.', 'ok'); await load(); }
+      const act = b.dataset.act;
+      if (act === 'delete') {
+        if (!(await confirmBox('Delete the account "' + user + '"? This cannot be undone.'))) return;
+        const ok = await attempt(async () => { await api('/Patient/' + encodeURIComponent(user), { method: 'DELETE' }); return true; });
+        if (ok) { toast('Customer deleted.', 'ok'); await load(); }
+      } else if (act === 'block' || act === 'unblock') {
+        if (act === 'block' && !(await confirmBox('Block "' + user + '"? They will not be able to log in.'))) return;
+        const ok = await attempt(async () => { await api('/Patient/' + encodeURIComponent(user) + '/' + act, { method: 'POST' }); return true; });
+        if (ok) { toast(act === 'block' ? 'Customer blocked.' : 'Customer unblocked.', 'ok'); await load(); }
+      }
     };
     await load();
   }
@@ -2660,11 +2720,12 @@
     let from = localDate(new Date(Date.now() - 29 * 86400000));
     let to = localDate();
     let groupBy = 'day';
+    let slowDays = 60;
     let exporter = null;
-    const tabs = [['sales', 'Sales'], ['profit', 'Profit & loss'], ['top', 'Top medicines'], ['stock', 'Stock value'], ['low', 'Low stock'], ['expiry', 'Expiry'], ['rx', 'Prescription register']];
+    const tabs = [['sales', 'Sales'], ['profit', 'Profit & loss'], ['top', 'Top medicines'], ['pmed', 'Profit by medicine'], ['pcomp', 'Profit by company'], ['stock', 'Stock value'], ['slow', 'Slow / dead stock'], ['low', 'Low stock'], ['expiry', 'Expiry'], ['rx', 'Prescription register']];
 
     function shell() {
-      const ranged = ['sales', 'profit', 'top', 'rx'].includes(tab);
+      const ranged = ['sales', 'profit', 'top', 'rx', 'pmed', 'pcomp'].includes(tab);
       view().innerHTML =
         pageHead('Reports', '<button class="btn ghost" id="rp-csv">Export CSV</button><button class="btn ghost" id="rp-print">Print</button>') +
         '<div class="tabs">' + tabs.map(([k, l]) => '<button class="tab ' + (k === tab ? 'active' : '') + '" data-tab="' + k + '">' + l + '</button>').join('') + '</div>' +
@@ -2672,6 +2733,7 @@
           '<label>To<input type="date" id="rp-to" value="' + to + '"></label>' +
           (tab === 'sales' ? '<label>Group by<select id="rp-group"><option value="day"' + (groupBy === 'day' ? ' selected' : '') + '>Day (daily sales)</option>' +
             '<option value="month"' + (groupBy === 'month' ? ' selected' : '') + '>Month (monthly sales)</option></select></label>' : '') + '</div>' : '') +
+        (tab === 'slow' ? '<div class="toolbar"><label>Not sold for (days)<select id="rp-days">' + [30, 60, 90, 180, 365].map((n) => '<option value="' + n + '"' + (n === slowDays ? ' selected' : '') + '>' + n + ' days</option>').join('') + '</select></label></div>' : '') +
         '<div class="card flush" id="rp-body"><div class="loading">Loading...</div></div>';
     }
 
@@ -2732,6 +2794,32 @@
             { h: 'Nearest expiry', cell: (r) => fmtDate(r.nearestExpiry) },
           ], d, 'Nothing is low on stock.');
           exporter = ['low-stock.csv', ['Medicine', 'Available'], d.map((r) => [r.medicineName, r.availableQuantity])];
+        } else if (tab === 'pmed' || tab === 'pcomp') {
+          const byCompany = tab === 'pcomp';
+          const d = await apiList('/Reports/profit-by-medicine' + qs + '&by=' + (byCompany ? 'company' : 'medicine'));
+          const totalProfit = d.reduce((n, r) => n + r.profit, 0);
+          body.innerHTML = (d.length ? '<div class="muted" style="padding:12px 18px">Total profit from these ' + (byCompany ? 'companies' : 'medicines') + ': <strong>' + money(totalProfit) + '</strong> (before expenses)</div>' : '') + table([
+            { h: byCompany ? 'Company' : 'Medicine', cell: (r) => '<strong>' + esc(r.name) + '</strong>' },
+            { h: 'Units sold', cls: 'num', cell: (r) => r.quantity },
+            { h: 'Sales', cls: 'num', cell: (r) => money(r.revenue) },
+            { h: 'Cost', cls: 'num', cell: (r) => money(r.cost) },
+            { h: 'Profit', cls: 'num', cell: (r) => '<strong>' + money(r.profit) + '</strong>' },
+            { h: 'Margin', cls: 'num', cell: (r) => (r.marginPercent < 0 ? badge(r.marginPercent + '%', 'danger') : r.marginPercent + '%') },
+          ], d, 'No sales in this period.');
+          exporter = [(byCompany ? 'profit-by-company' : 'profit-by-medicine') + '.csv', [byCompany ? 'Company' : 'Medicine', 'Units', 'Sales', 'Cost', 'Profit', 'Margin %'],
+            d.map((r) => [r.name, r.quantity, r.revenue, r.cost, r.profit, r.marginPercent])];
+        } else if (tab === 'slow') {
+          const d = await api('/Reports/slow-stock?days=' + slowDays);
+          body.innerHTML = '<div class="muted" style="padding:12px 18px">' + d.rows.length + ' medicines have not sold for ' + d.days + ' days. Money lying idle (at cost): <strong>' + money(d.totalCost) + '</strong>. ' +
+            'Consider a discount, a return to the supplier, or ordering less next time.</div>' + table([
+            { h: 'Medicine', cell: (r) => '<strong>' + esc(r.medicine) + '</strong>' },
+            { h: 'In stock', cls: 'num', cell: (r) => r.quantity },
+            { h: 'Cost value', cls: 'num', cell: (r) => money(r.costValue) },
+            { h: 'Last sold', cell: (r) => (r.lastSold ? fmtDate(r.lastSold) : '<span class="muted">never</span>') },
+            { h: 'Nearest expiry', cell: (r) => fmtDate(r.nearestExpiry) },
+          ], d.rows, 'Everything on the shelf has sold recently.');
+          exporter = ['slow-stock.csv', ['Medicine', 'In stock', 'Cost value', 'Last sold', 'Nearest expiry'],
+            d.rows.map((r) => [r.medicine, r.quantity, r.costValue, r.lastSold ? fmtDate(r.lastSold) : 'never', fmtDate(r.nearestExpiry)])];
         } else if (tab === 'rx') {
           const d = await apiList('/Reports/rx-register' + qs);
           body.innerHTML = table([
@@ -2779,6 +2867,7 @@
       if (e.target.id === 'rp-from') from = e.target.value;
       else if (e.target.id === 'rp-to') to = e.target.value;
       else if (e.target.id === 'rp-group') groupBy = e.target.value;
+      else if (e.target.id === 'rp-days') slowDays = parseInt(e.target.value, 10) || 60;
       else return;
       await load();
     };
@@ -2943,9 +3032,10 @@
   const routes = {
     dashboard:  { title: 'Dashboard',          roles: STAFF_ALL,  render: viewDashboard },
     counter:    { title: 'Counter POS',        roles: SELLERS,    render: viewCounter },
-    orders:     { title: 'Sales History',      roles: STAFF_ALL,  render: viewOrders },
+    orders:     { title: 'Sales History',      roles: STAFF_ALL,  render: (live) => viewOrders(live, false) },
+    onlineorders: { title: 'Online Orders',    roles: STAFF_ALL,  render: (live) => viewOrders(live, true) },
     returns:    { title: 'Sales Returns',      roles: STAFF_ALL,  render: viewReturns },
-    ledger:     { title: 'Customer Ledger',    roles: MONEY,      render: viewLedger },
+    ledger:     { title: 'Customer Udhaar',    roles: MONEY,      render: viewLedger },
     medicines:  { title: 'Medicine Catalog',   roles: INV,        render: viewMedicines },
     categories: { title: 'Categories',         roles: INV,        render: viewCategories },
     makers:     { title: 'Companies',          roles: INV,        render: viewManufacturers },
@@ -2961,7 +3051,7 @@
     expenses:   { title: 'Expenses',           roles: FINANCE,    render: viewExpenses },
     closing:    { title: 'Daily Closing',      roles: MONEY,      render: viewClosing },
     reports:    { title: 'Reports',            roles: FINANCE,    render: viewReports },
-    patients:   { title: 'Customers',          roles: ['ADMIN'],  render: viewPatients },
+    patients:   { title: 'Online Customers',   roles: ['ADMIN'],  render: viewPatients },
     staff:      { title: 'Staff',              roles: ['ADMIN'],  render: viewStaff },
     roles:      { title: 'Roles & Permissions', roles: ['ADMIN'], render: viewRoles },
     settings:   { title: 'Settings',           roles: ['ADMIN'],  render: viewSettings },
@@ -2980,6 +3070,7 @@
     dashboard: '<rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/>',
     counter: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/><path d="M7 9h6M7 12h3"/>',
     orders: '<path d="M6 3h12v18l-3-2-3 2-3-2-3 2z"/><path d="M9 8h6M9 12h6"/>',
+    onlineorders: '<path d="M3 4h2l2.4 10.4a2 2 0 0 0 2 1.6h7.7a2 2 0 0 0 2-1.5L21 8H6"/><circle cx="10" cy="20" r="1.3"/><circle cx="17" cy="20" r="1.3"/>',
     returns: '<path d="M9 14L4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-3"/>',
     ledger: '<path d="M4 4h12a4 4 0 0 1 4 4v12H8a4 4 0 0 1-4-4z"/><path d="M8 9h8M8 13h5"/>',
     medicines: '<rect x="3" y="9" width="18" height="6" rx="3" transform="rotate(-35 12 12)"/><path d="M9.5 8.8l5 6.4"/>',
@@ -3012,10 +3103,10 @@
     const groups = isStaff()
       ? [['Overview', ['dashboard']],
          ['Sales', ['counter', 'orders', 'returns', 'ledger']],
+         ['Online Shop', COUNTER_ONLY ? [] : ['onlineorders', 'patients']],
          ['Medicine Management', ['medicines', 'categories', 'makers']],
          ['Purchase & Inventory', ['suppliers', 'po', 'receipts', 'stock', 'reorder', 'adjust', 'movements', 'supret', 'supacc']],
          ['Finance', ['expenses', 'closing', 'reports']],
-         ['Customers', COUNTER_ONLY ? [] : ['patients']],
          ['Administration', ['staff', 'roles', 'settings', 'audit']]]
       : [['Menu', ['shop', 'myorders']]];
     $('#nav').innerHTML = groups

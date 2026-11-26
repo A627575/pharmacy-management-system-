@@ -25,7 +25,7 @@ namespace Pharmacy.Controllers
 			var weekStart = today.AddDays(-6);
 
 			var recent = await _context.Orders.AsNoTracking()
-				.Where(o => o.CreatedAt >= weekStart && o.CreatedAt < tomorrow && o.Status != OrderStatus.Cancelled)
+				.Where(o => o.CreatedAt >= weekStart && o.CreatedAt < tomorrow && o.Status == OrderStatus.Delivered)
 				.Select(o => new { o.CreatedAt, o.TotalAmount })
 				.ToListAsync();
 
